@@ -79,6 +79,9 @@ Invoke-Step "build Windows bundles ($Bundles)" {
 Invoke-Step "verify Windows GUI subsystem" {
   scripts/verify-windows-gui-subsystem.ps1 -Path "target\release\lcdiff-desktop.exe"
 }
+Invoke-Step "verify Windows sidecar shutdown" {
+  scripts/verify-windows-sidecar-shutdown.ps1 -Path "target\release\lcdiff-desktop.exe"
+}
 
 $bundleRoot = "target\release\bundle"
 if (-not (Test-Path -LiteralPath $bundleRoot -PathType Container)) {

@@ -66,6 +66,9 @@ Invoke-Step "sidecar smoke" { bash scripts/test-sidecar-smoke.sh }
 
 if (-not $SkipBundle) {
   Invoke-Step "build Windows debug bundles" { npm run tauri -- build --debug --bundles $Bundles }
+  Invoke-Step "verify Windows sidecar shutdown" {
+    scripts/verify-windows-sidecar-shutdown.ps1 -Path "target\debug\lcdiff-desktop.exe"
+  }
   if (-not (Test-Path -LiteralPath $BundleDir -PathType Container)) {
     throw "expected Windows bundle directory not found: $BundleDir"
   }
