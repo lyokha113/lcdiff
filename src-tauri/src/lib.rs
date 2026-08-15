@@ -149,11 +149,13 @@ pub fn run() {
             let mut state = AppState::new(app.path().resource_dir().ok());
             state.push_pending_open_paths(path_strings(startup_open_paths()));
             let sidecar = Arc::clone(&state.sidecar);
+            let sidecar_shutdowns = state.sidecar_shutdowns();
             std::thread::spawn(move || {
                 if let Ok(mut sidecar) = sidecar.lock() {
                     sidecar.warm_start().ok();
                 }
             });
+            app.manage(sidecar_shutdowns);
             app.manage(Arc::new(Mutex::new(state)));
             Ok(())
         })

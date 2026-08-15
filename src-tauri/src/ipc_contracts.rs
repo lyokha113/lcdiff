@@ -267,6 +267,7 @@ fn routing_helper_calls(source: &str) -> Vec<&str> {
         ("emit_open_paths(", "emit_open_paths"),
         ("emit_app_action(", "emit_app_action"),
         ("store_and_emit_open_paths(", "store_and_emit_open_paths"),
+        ("shutdown_sidecars(", "shutdown_sidecars"),
     ]
     .into_iter()
     .flat_map(|(pattern, helper)| {
@@ -720,10 +721,24 @@ fn locks_native_open_and_menu_producers_to_their_event_helpers() {
         routing_helper_calls(function_body(LIB_SOURCE, "run")),
         ["store_and_emit_open_paths"],
     );
+    let run_event = function_body(MENU_SOURCE, "handle_run_event");
     assert_eq!(
-        routing_helper_calls(function_body(MENU_SOURCE, "handle_run_event")),
-        ["store_and_emit_open_paths"],
+        routing_helper_calls(run_event),
+        ["shutdown_sidecars", "store_and_emit_open_paths"],
     );
+    assert!(
+        !run_event.contains("SharedState") && !run_event.contains(".lock()"),
+        "exit shutdown must not route through SharedState",
+    );
+    assert!(
+        run_event.contains("SidecarShutdowns"),
+        "exit shutdown must use separately managed sidecar handles",
+    );
+
+    let shutdown = function_body(include_str!("state.rs"), "shutdown_sidecars");
+    for worker in ["sidecar", "prefetch_sidecar", "deep_search_sidecar"] {
+        assert!(shutdown.contains(worker), "shutdown must cover {worker}");
+    }
 
     assert_eq!(
         registered_menu_event_handler(LIB_SOURCE),

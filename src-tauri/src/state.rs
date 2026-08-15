@@ -18,9 +18,43 @@ use lcdiff_core::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::{Side, sidecar_process::SidecarClient};
+use crate::{
+    Side,
+    sidecar_process::{SidecarClient, SidecarShutdown},
+};
 
 pub(crate) type SharedState = Arc<Mutex<AppState>>;
+
+#[derive(Clone)]
+pub(crate) struct SidecarShutdowns {
+    sidecar: SidecarShutdown,
+    prefetch_sidecar: SidecarShutdown,
+    deep_search_sidecar: SidecarShutdown,
+}
+
+impl SidecarShutdowns {
+    fn new(
+        sidecar: SidecarShutdown,
+        prefetch_sidecar: SidecarShutdown,
+        deep_search_sidecar: SidecarShutdown,
+    ) -> Self {
+        Self {
+            sidecar,
+            prefetch_sidecar,
+            deep_search_sidecar,
+        }
+    }
+
+    pub(crate) fn shutdown_sidecars(&self) {
+        for worker in [
+            &self.sidecar,
+            &self.prefetch_sidecar,
+            &self.deep_search_sidecar,
+        ] {
+            worker.shutdown();
+        }
+    }
+}
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -523,6 +557,7 @@ pub(crate) struct AppState {
     pub(crate) sidecar: Arc<Mutex<SidecarClient>>,
     pub(crate) prefetch_sidecar: Arc<Mutex<SidecarClient>>,
     pub(crate) deep_search_sidecar: Arc<Mutex<SidecarClient>>,
+    sidecar_shutdowns: SidecarShutdowns,
     pub(crate) prefetch_generation: [Arc<AtomicU64>; 2],
     pub(crate) deep_search_generation: Arc<AtomicU64>,
     pending_open_paths: Vec<String>,
@@ -594,6 +629,11 @@ impl AppState {
         let sidecar = SidecarClient::new(resource_dir);
         let prefetch_sidecar = sidecar.prefetch_worker();
         let deep_search_sidecar = sidecar.prefetch_worker();
+        let sidecar_shutdowns = SidecarShutdowns::new(
+            sidecar.shutdown_handle(),
+            prefetch_sidecar.shutdown_handle(),
+            deep_search_sidecar.shutdown_handle(),
+        );
         Self {
             left: None,
             right: None,
@@ -619,10 +659,15 @@ impl AppState {
             sidecar: Arc::new(Mutex::new(sidecar)),
             prefetch_sidecar: Arc::new(Mutex::new(prefetch_sidecar)),
             deep_search_sidecar: Arc::new(Mutex::new(deep_search_sidecar)),
+            sidecar_shutdowns,
             prefetch_generation: [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
             deep_search_generation: Arc::new(AtomicU64::new(0)),
             pending_open_paths: Vec::new(),
         }
+    }
+
+    pub(crate) fn sidecar_shutdowns(&self) -> SidecarShutdowns {
+        self.sidecar_shutdowns.clone()
     }
 
     pub(crate) fn push_pending_open_paths(&mut self, paths: Vec<String>) {

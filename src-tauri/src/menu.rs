@@ -10,7 +10,7 @@ use tauri::{
 
 use crate::{
     events::{emit_app_action, emit_open_paths},
-    state::SharedState,
+    state::{SharedState, SidecarShutdowns},
 };
 
 pub(crate) const MENU_ACTIONS: &[(&str, &str, &str, &str)] = &[
@@ -335,6 +335,12 @@ pub(crate) fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent
 }
 
 pub(crate) fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
+    if matches!(&event, RunEvent::Exit)
+        && let Some(shutdowns) = app.try_state::<SidecarShutdowns>()
+    {
+        shutdowns.shutdown_sidecars();
+    }
+
     #[cfg(target_os = "macos")]
     {
         if let RunEvent::Opened { urls } = event {
@@ -344,10 +350,5 @@ pub(crate) fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) 
                 .collect();
             store_and_emit_open_paths(app, paths);
         }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (app, event);
     }
 }

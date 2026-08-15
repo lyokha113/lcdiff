@@ -5,7 +5,7 @@ use std::{
     io::{BufReader, BufWriter},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, UNIX_EPOCH},
 };
@@ -17,6 +17,7 @@ use lcdiff_core::{
 
 pub struct SidecarClient {
     child: Option<SidecarProcess>,
+    shutdown: SidecarShutdown,
     next_id: u64,
     cache: std::sync::Arc<std::sync::Mutex<ResponseCache>>,
     resource_dir: Option<PathBuf>,
@@ -24,9 +25,64 @@ pub struct SidecarClient {
 }
 
 struct SidecarProcess {
-    process: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SidecarShutdown {
+    lifecycle: Arc<Mutex<SidecarLifecycle>>,
+}
+
+#[derive(Default)]
+struct SidecarLifecycle {
+    child: Option<Child>,
+    closed: bool,
+}
+
+impl SidecarShutdown {
+    pub(crate) fn shutdown(&self) {
+        let child = {
+            let mut lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lifecycle.closed = true;
+            lifecycle.child.take()
+        };
+        if let Some(mut child) = child {
+            child.kill().ok();
+            child.wait().ok();
+        }
+    }
+
+    fn stop(&self) {
+        let child = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .child
+            .take();
+        if let Some(mut child) = child {
+            child.kill().ok();
+            child.wait().ok();
+        }
+    }
+
+    fn register(&self, mut child: Child) -> Result<(), String> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !lifecycle.closed {
+            lifecycle.child = Some(child);
+            return Ok(());
+        }
+        drop(lifecycle);
+        child.kill().ok();
+        child.wait().ok();
+        Err("sidecar is shutting down".to_owned())
+    }
 }
 
 #[derive(Default)]
@@ -39,6 +95,21 @@ struct ResponseCache {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
+#[cfg(any(windows, test))]
+fn windows_sidecar_creation_flags() -> u32 {
+    0x0800_0000
+}
+
+#[cfg(windows)]
+fn configure_sidecar_process(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    command.creation_flags(windows_sidecar_creation_flags());
+}
+
+#[cfg(not(windows))]
+fn configure_sidecar_process(_command: &mut Command) {}
+
 impl Default for SidecarClient {
     fn default() -> Self {
         Self::new(None)
@@ -49,6 +120,7 @@ impl SidecarClient {
     pub fn new(resource_dir: Option<PathBuf>) -> Self {
         Self {
             child: None,
+            shutdown: SidecarShutdown::default(),
             next_id: 1,
             cache: std::sync::Arc::new(std::sync::Mutex::new(ResponseCache::default())),
             resource_dir,
@@ -59,6 +131,7 @@ impl SidecarClient {
     pub fn prefetch_worker(&self) -> Self {
         Self {
             child: None,
+            shutdown: SidecarShutdown::default(),
             next_id: 1,
             cache: std::sync::Arc::clone(&self.cache),
             resource_dir: self.resource_dir.clone(),
@@ -111,6 +184,15 @@ impl SidecarClient {
 
     pub fn cancel_current_request(&mut self) {
         self.stop();
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.child = None;
+        self.shutdown.shutdown();
+    }
+
+    pub(crate) fn shutdown_handle(&self) -> SidecarShutdown {
+        self.shutdown.clone()
     }
 
     fn request(
@@ -208,12 +290,15 @@ impl SidecarClient {
                 jar.display()
             ));
         }
-        let mut process = Command::new(java_executable(self.resource_dir.as_deref()))
+        let mut process = Command::new(java_executable(self.resource_dir.as_deref()));
+        process
             .arg("-jar")
             .arg(&jar)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        configure_sidecar_process(&mut process);
+        let mut process = process
             .spawn()
             .map_err(|error| format!("cannot spawn decompiler sidecar: {error}"))?;
         let stdin = process.stdin.take().ok_or("sidecar stdin is unavailable")?;
@@ -221,8 +306,8 @@ impl SidecarClient {
             .stdout
             .take()
             .ok_or("sidecar stdout is unavailable")?;
+        self.shutdown.register(process)?;
         self.child = Some(SidecarProcess {
-            process,
             stdin: BufWriter::new(stdin),
             stdout: Some(BufReader::new(stdout)),
         });
@@ -230,10 +315,8 @@ impl SidecarClient {
     }
 
     fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            child.process.kill().ok();
-            child.process.wait().ok();
-        }
+        self.child = None;
+        self.shutdown.stop();
     }
 
     fn next_request_id(&mut self) -> String {
@@ -245,7 +328,7 @@ impl SidecarClient {
 
 impl Drop for SidecarClient {
     fn drop(&mut self) {
-        self.stop();
+        self.shutdown();
     }
 }
 
@@ -391,16 +474,49 @@ fn sidecar_error(response: SidecarResponse) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
+    #[cfg(unix)]
     use std::{
-        fs::File,
-        process::{Command, Stdio},
+        process::{Child, Command, Stdio},
+        sync::{Arc, Mutex, mpsc},
+        thread,
         time::Duration,
     };
 
-    use lcdiff_core::{DecompileEngine, DecompileOptions, SidecarAction, SidecarRequest};
+    use lcdiff_core::{DecompileEngine, DecompileOptions, SidecarAction};
+
+    #[cfg(unix)]
+    use lcdiff_core::SidecarRequest;
     use tempfile::tempdir;
 
-    use super::{ResponseCache, SidecarClient, SidecarProcess, cache_key};
+    use super::{ResponseCache, SidecarClient, cache_key};
+
+    #[cfg(unix)]
+    use super::{SidecarProcess, SidecarShutdown};
+
+    #[cfg(unix)]
+    fn process_is_running(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(unix)]
+    fn attach_process(client: &mut SidecarClient, mut process: Child) -> u32 {
+        let pid = process.id();
+        let stdin = process.stdin.take().unwrap();
+        let stdout = process.stdout.take().unwrap();
+        client.shutdown.register(process).unwrap();
+        client.child = Some(SidecarProcess {
+            stdin: std::io::BufWriter::new(stdin),
+            stdout: Some(std::io::BufReader::new(stdout)),
+        });
+        pid
+    }
 
     #[test]
     fn caches_source_values() {
@@ -515,24 +631,26 @@ mod tests {
         assert_ne!(default_key, configured_key);
     }
 
+    #[test]
+    fn windows_sidecar_creation_flags_disable_console() {
+        assert_eq!(super::windows_sidecar_creation_flags(), 0x0800_0000);
+        assert!(
+            include_str!("sidecar_process.rs").contains("configure_sidecar_process(&mut process);")
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn stops_process_after_timeout() {
-        let mut process = Command::new("sh")
+        let process = Command::new("sh")
             .args(["-c", "sleep 5"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdin = process.stdin.take().unwrap();
-        let stdout = process.stdout.take().unwrap();
         let mut client = SidecarClient::default();
         client.request_timeout = Duration::from_millis(20);
-        client.child = Some(SidecarProcess {
-            process,
-            stdin: std::io::BufWriter::new(stdin),
-            stdout: Some(std::io::BufReader::new(stdout)),
-        });
+        attach_process(&mut client, process);
         let error = client
             .send(&SidecarRequest {
                 id: "timeout".to_owned(),
@@ -551,23 +669,96 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cancel_current_request_stops_running_process() {
-        let mut process = Command::new("sh")
+        let process = Command::new("sh")
             .args(["-c", "sleep 5"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdin = process.stdin.take().unwrap();
-        let stdout = process.stdout.take().unwrap();
         let mut client = SidecarClient::default();
-        client.child = Some(SidecarProcess {
-            process,
-            stdin: std::io::BufWriter::new(stdin),
-            stdout: Some(std::io::BufReader::new(stdout)),
-        });
+        attach_process(&mut client, process);
 
         client.cancel_current_request();
 
         assert!(client.child.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_stops_running_process() {
+        let process = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut client = SidecarClient::default();
+        let pid = attach_process(&mut client, process);
+
+        client.shutdown();
+
+        assert!(client.child.is_none());
+        assert!(!process_is_running(pid), "process {pid} survived shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_before_registration_stops_running_process() {
+        let process = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = process.id();
+        let shutdown = SidecarShutdown::default();
+
+        shutdown.shutdown();
+        assert_eq!(
+            shutdown.register(process).unwrap_err(),
+            "sidecar is shutting down"
+        );
+
+        assert!(!process_is_running(pid), "process {pid} survived shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_handle_stops_running_process_while_client_lock_is_held() {
+        let process = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut client = SidecarClient::default();
+        let pid = attach_process(&mut client, process);
+        let shutdown = client.shutdown_handle();
+        let client = Arc::new(Mutex::new(client));
+        let (locked_sender, locked_receiver) = mpsc::sync_channel(1);
+        let (release_sender, release_receiver) = mpsc::sync_channel(1);
+        let held_client = Arc::clone(&client);
+        let holder = thread::spawn(move || {
+            let _guard = held_client.lock().unwrap();
+            locked_sender.send(()).unwrap();
+            release_receiver.recv().unwrap();
+        });
+        locked_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+
+        let (shutdown_sender, shutdown_receiver) = mpsc::sync_channel(1);
+        let shutdown_thread = thread::spawn(move || {
+            shutdown.shutdown();
+            shutdown_sender.send(()).unwrap();
+        });
+        shutdown_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(!process_is_running(pid), "process {pid} survived shutdown");
+
+        release_sender.send(()).unwrap();
+        holder.join().unwrap();
+        shutdown_thread.join().unwrap();
     }
 }
