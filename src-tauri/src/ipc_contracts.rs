@@ -409,6 +409,7 @@ fn serializes_summary_and_preview_dtos_with_required_nulls() {
             language: "java".to_owned(),
             details: None,
             content: "class Main {}".to_owned(),
+            editable: true,
         })
         .unwrap(),
         json!({
@@ -417,6 +418,7 @@ fn serializes_summary_and_preview_dtos_with_required_nulls() {
             "language": "java",
             "details": null,
             "content": "class Main {}",
+            "editable": true,
         }),
     );
 }

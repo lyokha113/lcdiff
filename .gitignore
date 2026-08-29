@@ -6,6 +6,7 @@
 .serena/
 .superpowers/
 .worktrees/
+.pi/
 
 # Local environment and logs.
 .env

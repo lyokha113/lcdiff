@@ -111,6 +111,15 @@ describe("WorkspaceTabs", () => {
     expect(screen.getByRole("tab", { name: /Foo\.class/ })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Bar\.class/ })).toBeInTheDocument();
   });
+  it("shows diff status dots in Compare mode only", () => {
+    setup();
+    expect(document.querySelectorAll(".workspace-tab-dot")).toHaveLength(2);
+  });
+  it("hides diff status dots on View mode tabs", () => {
+    setup({ mode: "single" });
+    expect(screen.getByRole("tab", { name: /Bar\.class/ })).toBeInTheDocument();
+    expect(document.querySelector(".workspace-tab-dot")).toBeNull();
+  });
   it("marks the active tab with aria-selected", () => {
     setup({ activeId: "com/x/Bar.class" });
     expect(screen.getByRole("tab", { name: /Bar\.class/ })).toHaveAttribute("aria-selected", "true");

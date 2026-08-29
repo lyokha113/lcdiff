@@ -1815,6 +1815,7 @@ export function App() {
     mode === "single" &&
     viewMode === "source" &&
     !!preview.left &&
+    preview.left.editable !== false &&
     activeViewSource?.signed !== true &&
     !preview.left.path.includes("!/") &&
     isEditableTextPreview(preview.left);

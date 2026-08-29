@@ -75,6 +75,10 @@ struct EntryPreview {
     language: String,
     details: Option<String>,
     content: String,
+    /// Whether `stage_view_write`/`stage_write` would accept an edit of this entry.
+    /// The UI must not guess: the preview `content` is decoded lossily, so a
+    /// non-UTF-8 entry looks perfectly editable in the string alone.
+    editable: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -268,7 +272,7 @@ mod tests {
         read_text_file_from_path, resolve_optional_side_nested_archive, resolve_view_entry,
         resolve_view_nested_archive, search_archive, side_snapshot, validate_path,
     };
-    use lcdiff_core::{Archive, ArchiveSourceKind, DecompileEngine};
+    use lcdiff_core::{Archive, ArchiveSourceKind, DecompileEngine, EntryKind};
     #[cfg(not(target_os = "macos"))]
     use tauri::Manager;
     use tauri::{Listener, Manager as _};
@@ -853,6 +857,42 @@ mod tests {
 
         assert_eq!(preview.path, "docs/file.txt");
         assert_eq!(preview.content, "nested-content");
+        assert!(preview.editable);
+    }
+
+    #[test]
+    fn view_entry_with_non_utf8_bytes_is_reported_uneditable_and_cannot_be_staged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("app.jar");
+        // ISO-8859-1 `a with umlaut` is not valid UTF-8, but the preview decodes it
+        // lossily, so the string the UI judges editability from always looks clean.
+        write_zip(&path, &[("config.properties", b"key=v\xe4lue\n")]);
+
+        let mut state = AppState::new(None);
+        let source = open_view_source_through_production(&mut state, path.display().to_string())
+            .expect("open view source");
+        let snapshot = state
+            .view_source_snapshot(&source.id)
+            .expect("view source snapshot");
+        let preview = read_entry_preview(
+            &snapshot.archive,
+            DecompileEngine::Cfr,
+            &std::sync::Mutex::new(SidecarClient::default()),
+            "config.properties".to_owned(),
+        )
+        .expect("read preview");
+
+        assert_eq!(preview.kind, EntryKind::Text);
+        assert!(preview.content.contains('\u{FFFD}'), "{}", preview.content);
+        // The preview string alone would fool the UI into unlocking the editor; the
+        // flag carries the byte-level truth the staging command enforces.
+        assert!(!preview.editable);
+        assert_eq!(
+            state
+                .stage_view_write(&source.id, "config.properties", "key=edited\n")
+                .expect_err("stage"),
+            "entry is not an editable text file"
+        );
     }
 
     #[test]

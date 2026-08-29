@@ -66,6 +66,12 @@ export interface EntryPreview {
   language: string;
   details?: string | null;
   content: string;
+  /**
+   * Backend verdict on whether staging an edit of this entry would succeed.
+   * Absent only in fixtures; `content` is decoded lossily, so the UI cannot tell
+   * a non-UTF-8 entry from an editable one by looking at it.
+   */
+  editable?: boolean;
 }
 
 export interface DiffTab {

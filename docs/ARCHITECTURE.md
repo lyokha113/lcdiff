@@ -229,7 +229,9 @@ and backend source handles instead of the Compare left/right slots. Root-level
 UTF-8 text entries use a View-owned merge plan, so edits stay staged until Save
 and preserve the same atomic rewrite/backup contract as Compare. Decompiled
 classes, binary entries, signed archives, and entries inside nested archives
-remain read-only. Compare-only tree filters, the Compare content-line filter,
+remain read-only. The entry preview carries the backend's `editable` verdict, so
+the editor never unlocks an entry that staging would reject: preview content is
+decoded lossily and cannot reveal invalid UTF-8 or NUL bytes on its own. Compare-only tree filters, the Compare content-line filter,
 and cross-side merge controls do not render in View. The content filter is
 display-only: it leaves Monaco's original models, line coordinates, navigation,
 and staged merge operations intact.

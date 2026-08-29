@@ -2298,6 +2298,38 @@ describe("App file-merge wiring", () => {
     expect(screen.getByLabelText("Save to archive (1)")).toBeEnabled();
   });
 
+  it("keeps a View entry the backend cannot stage read-only", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "read_view_entry") {
+        return {
+          path: args?.entryPath as string,
+          kind: "text",
+          language: "ini",
+          content: "key=v\uFFFDlue",
+          editable: false,
+        };
+      }
+      return defaultInvoke(cmd, args);
+    });
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    const editor = await screen.findByTestId("editor");
+    expect(editor).toHaveAttribute("readonly");
+
+    fireEvent.change(editor, { target: { value: "key=edited" } });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("Save to archive (0)")).toBeDisabled();
+    expect(screen.queryByText("1 pending")).not.toBeInTheDocument();
+  });
+
   it("surfaces a failed View unstage while retaining the pending edit", async () => {
     const user = userEvent.setup();
     chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");

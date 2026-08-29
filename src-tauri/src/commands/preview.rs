@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use lcdiff_core::{Archive, DecompileEngine, EntryKind};
+use lcdiff_core::{Archive, DecompileEngine, EntryKind, edit};
 use sha2::{Digest, Sha256};
 use tauri::State;
 
@@ -107,6 +107,7 @@ pub(crate) fn read_entry_preview(
             language: "plaintext".to_owned(),
             details: None,
             content: String::new(),
+            editable: false,
         });
     }
     let source_path = archive
@@ -149,6 +150,7 @@ pub(crate) fn read_entry_preview(
         language: language.to_owned(),
         details,
         content,
+        editable: edit::editable_text(&entry, &bytes),
     })
 }
 

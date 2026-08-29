@@ -98,7 +98,6 @@ export function WorkspaceTabs({
       )}
       <div className="workspace-tabs-scroll" role="tablist" aria-label="Open diff tabs">
         {tabs.map((tab) => {
-          const status = statusPresentation(tab.status);
           return (
             <div
               key={tab.path}
@@ -112,7 +111,12 @@ export function WorkspaceTabs({
               onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); onCloseTab(tab.path); } }}
             >
               <FileDiff />
-              <span className={`workspace-tab-dot ${status.className}`} aria-hidden="true" />
+              {mode === "compare" && (
+                <span
+                  className={`workspace-tab-dot ${statusPresentation(tab.status).className}`}
+                  aria-hidden="true"
+                />
+              )}
               <span className="workspace-tab-label">{basename(tab.path)}</span>
               <button
                 type="button"
