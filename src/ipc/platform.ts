@@ -1,6 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  confirm as confirmDialog,
   open,
   save,
   type OpenDialogOptions,
@@ -22,6 +23,12 @@ export type WindowCloseRequestEvent = {
   preventDefault(): void;
 };
 
+// Best effort: the listener may already be gone when the webview is tearing
+// down (e.g. window destroyed right after cleanup).
+export function dropUnlisten(unlisten: Unlisten | undefined): void {
+  void Promise.resolve(unlisten?.()).catch(() => undefined);
+}
+
 function ownRegistration(
   register: () => Promise<Unlisten>,
   onError?: ListenErrorHandler,
@@ -32,7 +39,7 @@ function ownRegistration(
   void register()
     .then((unlisten) => {
       if (disposed) {
-        unlisten();
+        dropUnlisten(unlisten);
       } else {
         stop = unlisten;
       }
@@ -44,7 +51,7 @@ function ownRegistration(
   return () => {
     if (disposed) return;
     disposed = true;
-    stop?.();
+    dropUnlisten(stop);
     stop = undefined;
   };
 }
@@ -73,6 +80,15 @@ export function savePathDialog(options?: SaveDialogOptions): Promise<string | nu
   return save(options);
 }
 
+// Native window.confirm is a silent no-op in the Tauri webview (macOS WKWebView
+// returns false without ever showing a dialog), so route confirmations through
+// the dialog plugin in the desktop app and keep the browser fallback for dev.
+export function confirmPrompt(message: string): Promise<boolean> {
+  return isTauriRuntime()
+    ? confirmDialog(message, { title: "LCDiff", kind: "warning" })
+    : Promise.resolve(globalThis.confirm(message));
+}
+
 export function subscribeWindowDragDrop(
   handler: (event: WindowDragDropEvent) => void,
   onError?: ListenErrorHandler,
@@ -84,6 +100,7 @@ export function subscribeWindowDragDrop(
 }
 
 export function subscribeWindowCloseRequested(
+  // preventDefault() must run synchronously, so this handler is never async.
   handler: (event: WindowCloseRequestEvent) => void,
   onError?: ListenErrorHandler,
 ): Unlisten {

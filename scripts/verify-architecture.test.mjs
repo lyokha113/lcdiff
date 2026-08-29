@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import * as architecture from './verify-architecture.mjs';
 
-const { verifyPhaseOneArchitecture } = architecture;
+const { verifyCapabilityPermissions, verifyPhaseOneArchitecture } = architecture;
 
 const cleanMain = `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 fn main() {
@@ -1217,4 +1217,35 @@ test('ignores dynamic IPC import text in App comments and strings', () => {
   `;
 
   assert.deepEqual(verifyPhaseFourArchitecture(sources), []);
+});
+
+test('accepts the dialog capability set the desktop app uses', () => {
+  assert.deepEqual(
+    verifyCapabilityPermissions({
+      capabilitySource: JSON.stringify({
+        permissions: ['core:default', 'core:window:allow-destroy', 'dialog:default'],
+      }),
+    }),
+    [],
+  );
+});
+
+test('rejects dialog grants that omit the Save As command', () => {
+  assert.deepEqual(
+    verifyCapabilityPermissions({
+      capabilitySource: JSON.stringify({ permissions: ['dialog:allow-open'] }),
+    }),
+    ['default capability must grant dialog:default (message + save + open)'],
+  );
+});
+
+test('rejects deprecated dialog permission aliases', () => {
+  assert.deepEqual(
+    verifyCapabilityPermissions({
+      capabilitySource: JSON.stringify({
+        permissions: ['dialog:default', 'dialog:allow-ask'],
+      }),
+    }),
+    ['dialog:allow-ask is a deprecated dialog permission alias'],
+  );
 });

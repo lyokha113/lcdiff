@@ -2,6 +2,7 @@ import Editor, { DiffEditor } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import { useMemo } from "react";
 import { Button } from "@/components/ui/button";
+import { confirmPrompt } from "@/ipc/platform";
 import type { Side } from "@/lib/types";
 import type { FreeTextHistoryEntry } from "./free-text-history";
 import {
@@ -97,11 +98,7 @@ export function FreeTextWorkspace({
           variant="outline"
           disabled={!draftLeft && !draftRight}
           onClick={() => {
-            if (
-              (draftLeft || draftRight)
-              && !globalThis.confirm("Clear both free text drafts?")
-            ) return;
-            onClearDrafts();
+            void confirmPrompt("Clear both free text drafts?").then((ok) => ok && onClearDrafts());
           }}
         >
           Clear drafts

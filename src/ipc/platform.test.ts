@@ -12,6 +12,7 @@ const tauri = vi.hoisted(() => {
     getCurrentWindow: vi.fn(() => currentWindow),
     open: vi.fn(),
     save: vi.fn(),
+    confirm: vi.fn(),
   };
 });
 
@@ -26,10 +27,12 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: tauri.open,
   save: tauri.save,
+  confirm: tauri.confirm,
 }));
 
 import {
   assetUrl,
+  confirmPrompt,
   destroyCurrentWindow,
   isTauriRuntime,
   openPathDialog,
@@ -48,6 +51,7 @@ describe("platform adapter", () => {
     tauri.currentWindow.destroy.mockResolvedValue(undefined);
     tauri.open.mockResolvedValue("/tmp/a.jar");
     tauri.save.mockResolvedValue("/tmp/merged.jar");
+    tauri.confirm.mockResolvedValue(true);
   });
 
   it("forwards exact dialog options and returns the selected path", async () => {
@@ -112,6 +116,41 @@ describe("platform adapter", () => {
     await Promise.resolve();
 
     expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it("swallows a rejected unlisten so teardown never rejects unhandled", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    tauri.currentWindow.onDragDropEvent.mockResolvedValue(() => Promise.reject(new Error("gone")));
+
+    const disposeBeforeListen = subscribeWindowDragDrop(vi.fn());
+    disposeBeforeListen();
+    const disposeAfterListen = subscribeWindowDragDrop(vi.fn());
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    disposeAfterListen();
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    process.off("unhandledRejection", unhandled);
+
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it("uses the native dialog plugin for confirmations in Tauri", async () => {
+    (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    tauri.confirm.mockResolvedValueOnce(false);
+
+    await expect(confirmPrompt("Discard unsaved changes and close LCDiff?")).resolves.toBe(false);
+    expect(tauri.confirm).toHaveBeenCalledWith("Discard unsaved changes and close LCDiff?", {
+      title: "LCDiff",
+      kind: "warning",
+    });
+  });
+
+  it("falls back to window.confirm in a browser", async () => {
+    const confirmSpy = vi.spyOn(globalThis, "confirm").mockReturnValue(true);
+
+    await expect(confirmPrompt("Clear both free text drafts?")).resolves.toBe(true);
+    expect(confirmSpy).toHaveBeenCalledWith("Clear both free text drafts?");
+    confirmSpy.mockRestore();
   });
 
   it("destroys the current native window through the adapter", async () => {

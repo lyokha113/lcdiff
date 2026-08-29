@@ -41,6 +41,7 @@ import {
 } from "@/ipc/events";
 import {
   assetUrl,
+  confirmPrompt,
   destroyCurrentWindow,
   isTauriRuntime,
   openPathDialog,
@@ -373,6 +374,7 @@ export function App() {
     moveHunkTo,
   } = merge.actions;
   const stagedEntriesRef = useRef(stagedEntries);
+  const stagedCloseRef = useRef({ target: stagedTarget, clear: clearStaged });
   const tempStateRef = useRef({
     session: tempMerge.session,
     retryOperation: tempMerge.retryOperation,
@@ -380,6 +382,7 @@ export function App() {
   });
   const pendingTempSourceChangeRef = useRef(pendingTempSourceChange);
   stagedEntriesRef.current = stagedEntries;
+  stagedCloseRef.current = { target: stagedTarget, clear: clearStaged };
   tempStateRef.current = {
     session: tempMerge.session,
     retryOperation: tempMerge.retryOperation,
@@ -1602,12 +1605,20 @@ export function App() {
         setTempCloseOpen(true);
         return;
       }
-      if (!stagedTarget) return;
+      if (!stagedCloseRef.current.target) return;
       event.preventDefault();
-      if (!globalThis.confirm("Discard unsaved changes and close LCDiff?")) return;
-      void clearStaged().then(destroyCurrentWindow);
+      void confirmPrompt("Discard unsaved changes and close LCDiff?").then(async (confirmed) => {
+        if (!confirmed) return;
+        // Staged state is session-only and the process is going away anyway, so
+        // a failed clear must not leave the window stuck open after an explicit
+        // "discard and close".
+        await stagedCloseRef.current.clear().catch(() => undefined);
+        await destroyCurrentWindow();
+      });
     });
-  }, [clearStaged, stagedTarget]);
+    // Refs only: re-subscribing on every preview change would leave a gap with
+    // no close listener while the old registration is being torn down.
+  }, []);
 
   async function runSearch() {
     const searchId = searchStreamId.current + 1;

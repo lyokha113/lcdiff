@@ -355,9 +355,11 @@ const DIRECTORY_PICKER_OPTIONS: OpenDialogOptions = {
 // validate_path + open_archive.
 const chooseFile = vi.fn(async (_options?: OpenDialogOptions): Promise<string | null> => "/tmp/config.json");
 const chooseSave = vi.fn(async (_options?: unknown): Promise<string | null> => "/tmp/merged.jar");
+const chooseConfirm = vi.fn(async (_message?: string, _options?: unknown): Promise<boolean> => true);
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: (options?: OpenDialogOptions) => chooseFile(options),
   save: (options?: unknown) => chooseSave(options),
+  confirm: (message?: string, options?: unknown) => chooseConfirm(message, options),
 }));
 
 const updateClientMocks = vi.hoisted(() => {
@@ -621,6 +623,8 @@ describe("App file-merge wiring", () => {
     chooseFile.mockImplementation(async () => "/tmp/config.json");
     chooseSave.mockReset();
     chooseSave.mockImplementation(async () => "/tmp/merged.jar");
+    chooseConfirm.mockReset();
+    chooseConfirm.mockImplementation(async () => true);
     destroyWindow.mockClear();
     setOriginal.mockClear();
     setModified.mockClear();
@@ -4441,6 +4445,56 @@ describe("App file-merge wiring", () => {
     });
     expect(screen.getByRole("status")).toHaveTextContent(/retry Discard before closing/i);
     await user.click(within(discardRecoveryPrompt).getByRole("button", { name: "Retry Discard" }));
+    await waitFor(() => expect(destroyWindow).toHaveBeenCalledOnce());
+  });
+
+  it("closes via the native confirm dialog when only staged merge changes are pending", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    await user.click(screen.getByLabelText("Take all into right"));
+    await waitFor(() => expect(closeRequestHandler).toBeDefined());
+
+    // Declining keeps the window open.
+    chooseConfirm.mockResolvedValueOnce(false);
+    await act(async () => {
+      await closeRequestHandler?.({ preventDefault: vi.fn() });
+    });
+    expect(chooseConfirm).toHaveBeenCalledWith("Discard unsaved changes and close LCDiff?", expect.anything());
+    expect(destroyWindow).not.toHaveBeenCalled();
+
+    // Accepting clears staged copies, then destroys the window.
+    chooseConfirm.mockResolvedValueOnce(true);
+    await act(async () => {
+      await closeRequestHandler?.({ preventDefault: vi.fn() });
+    });
+    await waitFor(() => expect(destroyWindow).toHaveBeenCalledOnce());
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "clear_staged")).toBe(true);
+  });
+
+  it("closes after a failed staged-clear instead of hanging", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    await user.click(screen.getByLabelText("Take all into right"));
+    await waitFor(() => expect(closeRequestHandler).toBeDefined());
+
+    // Staged state is session-only and the process is going away, so a failed
+    // clear must not leave the window open behind an unhandled rejection.
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "clear_staged") throw new Error("sidecar gone");
+      return defaultInvoke(cmd, args);
+    });
+    await act(async () => {
+      await closeRequestHandler?.({ preventDefault: vi.fn() });
+    });
+
     await waitFor(() => expect(destroyWindow).toHaveBeenCalledOnce());
   });
 });

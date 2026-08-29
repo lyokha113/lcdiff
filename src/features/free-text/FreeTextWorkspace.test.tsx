@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -129,6 +129,19 @@ describe("Free text workspace", () => {
     expect(confirm).toHaveBeenCalledWith("Clear both free text drafts?");
     expect(screen.getByLabelText("Left free text input")).toHaveValue("left draft");
     expect(screen.getByLabelText("Right free text input")).toHaveValue("right draft");
+  });
+
+  it("clears both drafts when clearing is confirmed", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "confirm").mockReturnValue(true);
+    renderWorkspace();
+
+    await user.type(screen.getByLabelText("Left free text input"), "left draft");
+    await user.type(screen.getByLabelText("Right free text input"), "right draft");
+    await user.click(screen.getByRole("button", { name: "Clear drafts" }));
+
+    await waitFor(() => expect(screen.getByLabelText("Left free text input")).toHaveValue(""));
+    expect(screen.getByLabelText("Right free text input")).toHaveValue("");
   });
 
   it("persists confirmed Free text results across remount and clears history", async () => {

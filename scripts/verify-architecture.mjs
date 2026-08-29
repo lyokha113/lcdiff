@@ -1242,6 +1242,24 @@ function readFrontendSources(directory) {
   );
 }
 
+export function verifyCapabilityPermissions({ capabilitySource }) {
+  const violations = [];
+  const { permissions = [] } = JSON.parse(capabilitySource);
+  // The desktop app opens, saves, and confirms through plugin-dialog. Granting
+  // the per-command aliases has already drifted once and left Save As denied.
+  if (!permissions.includes('dialog:default')) {
+    violations.push(
+      'default capability must grant dialog:default (message + save + open)',
+    );
+  }
+  for (const permission of permissions) {
+    if (/^dialog:(allow-)?(ask|confirm)$/.test(permission)) {
+      violations.push(`${permission} is a deprecated dialog permission alias`);
+    }
+  }
+  return violations;
+}
+
 export function verifyRepository() {
   const rustSources = readRustSources('src-tauri/src');
   const frontendSources = readFrontendSources('src');
@@ -1281,6 +1299,9 @@ export function verifyRepository() {
     }),
     ...verifyPhaseThreeArchitecture({ frontendSources }),
     ...verifyPhaseFourArchitecture({ frontendSources }),
+    ...verifyCapabilityPermissions({
+      capabilitySource: readTrackedSource('src-tauri/capabilities/default.json'),
+    }),
   ];
 }
 

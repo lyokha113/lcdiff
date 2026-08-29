@@ -1,4 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
+import { dropUnlisten } from "@/ipc/platform";
 import type {
   AppActionPayload,
   DeepSearchMatch,
@@ -21,7 +22,7 @@ function subscribe<T>(
   void listen<T>(eventName, (event) => handler(event.payload))
     .then((unlisten) => {
       if (disposed) {
-        unlisten();
+        dropUnlisten(unlisten);
       } else {
         stop = unlisten;
       }
@@ -33,7 +34,7 @@ function subscribe<T>(
   return () => {
     if (disposed) return;
     disposed = true;
-    stop?.();
+    dropUnlisten(stop);
     stop = undefined;
   };
 }
