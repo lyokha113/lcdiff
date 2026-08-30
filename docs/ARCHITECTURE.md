@@ -236,6 +236,14 @@ and cross-side merge controls do not render in View. The content filter is
 display-only: it leaves Monaco's original models, line coordinates, navigation,
 and staged merge operations intact.
 
+Compare rows also take a modifier selection: Ctrl/Cmd-click toggles a row,
+Shift-click takes the visible range, and a plain click returns to single
+selection. Right-clicking a selected row copies the whole selection as one
+batch, sized to the rows that actually have the source side, and a failed path
+is reported without rolling back the ones that staged. Entries inside an
+expanded archive stay outside the selection because they belong to that
+archive's own staging flow.
+
 Free text mode is a frontend workspace for ad hoc paste/type comparison. It
 keeps editable left/right draft buffers separate from readonly confirmed diff
 results. A result is created only when the user confirms comparison, and

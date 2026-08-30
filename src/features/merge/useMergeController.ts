@@ -84,6 +84,32 @@ export function useMergeController({
     }
   }, [getContext, onMessage]);
 
+  // Bulk copy stages every path and merges the staged entries once, so a
+  // selection of two hundred files costs one re-render instead of two hundred.
+  // A path that fails is reported and skipped: staged entries are per-file, so
+  // there is nothing to roll back.
+  const copyMany = useCallback(async (from: Side, to: Side, paths: string[]) => {
+    if (!paths.length) return;
+    const additions: Record<string, StagedEntry> = {};
+    let failure = "";
+    for (const path of paths) {
+      try {
+        await stageCopy(from, to, path);
+        additions[path] = { side: to, kind: "copy" };
+      } catch (error) {
+        failure ||= String(error);
+      }
+    }
+    const staged = Object.keys(additions).length;
+    if (staged) {
+      setStagedTarget(to);
+      setStagedEntries((current) => ({ ...current, ...additions }));
+    }
+    onMessage(staged === paths.length
+      ? `Staged ${staged} ${staged === 1 ? "file" : "files"} → ${to}`
+      : `Staged ${staged} of ${paths.length} files → ${to}${failure ? `; ${failure}` : ""}`);
+  }, [onMessage]);
+
   const save = useCallback(async (targetSide: Side, signedConfirmed = false) => {
     const context = getContext();
     if (context.mode === "single") {
@@ -458,6 +484,7 @@ export function useMergeController({
     },
     actions: {
       copy,
+      copyMany,
       save,
       confirmSignedSave,
       clearStaged,

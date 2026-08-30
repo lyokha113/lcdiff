@@ -1362,6 +1362,17 @@ try {
   await mockedPage.locator("text=00000000  de ad be ef").waitFor({ timeout: 5_000 });
   await mockedPage.locator("text=00000000  fe ed fa ce").waitFor({ timeout: 5_000 });
 
+  // Bulk copy: modifier-click two rows, then the context menu copies them at once.
+  await showFilesTab();
+  const clickModifier = process.platform === "darwin" ? "Meta" : "Control";
+  const bulkConfigRow = mockedPage.locator("button.tree-file", { hasText: "config.txt" });
+  await bulkConfigRow.click({ modifiers: [clickModifier] });
+  await mockedPage.locator("button.tree-file", { hasText: "left-only.txt" })
+    .click({ modifiers: [clickModifier] });
+  await bulkConfigRow.click({ button: "right" });
+  await mockedPage.getByRole("menuitem", { name: "Copy 2 files to right" }).click();
+  await mockedPage.locator("text=Staged 2 files → right").waitFor({ timeout: 5_000 });
+
   // Single-mode switch guard: asked to save or discard while staged.
   await mockedPage.getByRole("button", { name: "View mode" }).click();
   const stagedNavDialog = mockedPage.getByRole("dialog", { name: "Unsaved changes" });

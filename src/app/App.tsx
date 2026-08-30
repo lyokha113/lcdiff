@@ -361,6 +361,7 @@ export function App() {
   } = merge.setters;
   const {
     copy,
+    copyMany,
     save,
     confirmSignedSave,
     clearStaged,
@@ -1289,6 +1290,11 @@ export function App() {
     if (!guardTempTargetMutation(to)) return Promise.resolve();
     return copy(from, to, pair);
   }, [copy, guardTempTargetMutation]);
+
+  const guardedCopyMany = useCallback((from: Side, to: Side, paths: string[]) => {
+    if (!guardTempTargetMutation(to)) return Promise.resolve();
+    return copyMany(from, to, paths);
+  }, [copyMany, guardTempTargetMutation]);
 
   const guardedStageFileSide = useCallback((
     side: Side,
@@ -2322,6 +2328,7 @@ export function App() {
                     onInspect={(pair) => { setSelectedSearchResult(undefined); void inspect(pair); }}
                     onSelect={(pair) => { setSelectedSearchResult(undefined); selectPair(pair); }}
                     onCopy={(from, to, pair) => void guardedCopy(from, to, pair)}
+                    onCopyMany={(from, to, paths) => void guardedCopyMany(from, to, paths)}
                     onUnstage={(entryPath) => void guardedUnstage(entryPath)}
                     onExpandArchive={(fullPath) => void expandArchive(fullPath)}
                   />
@@ -2349,6 +2356,7 @@ export function App() {
                     onInspect={(pair) => { setSelectedSearchResult(undefined); void inspect(pair); }}
                     onSelect={(pair) => { setSelectedSearchResult(undefined); selectPair(pair); }}
                     onCopy={(from, to, pair) => void guardedCopy(from, to, pair)}
+                    onCopyMany={(from, to, paths) => void guardedCopyMany(from, to, paths)}
                     onUnstage={(entryPath) => void guardedUnstage(entryPath)}
                     onExpandArchive={(fullPath) => void expandArchive(fullPath)}
                   />

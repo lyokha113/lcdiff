@@ -3875,6 +3875,74 @@ describe("App file-merge wiring", () => {
     expect(await screen.findByRole("dialog", { name: "Resolve merge conflicts" })).toBeInTheDocument();
   });
 
+  it("copies every selected row to the target side in one batch", async () => {
+    invoke.mockImplementation((cmd, args) => {
+      if (cmd === "compute_diff") {
+        return Promise.resolve({
+          pairs: [
+            { path: "config.json", status: "different" as const, left: FILE_ENTRY, right: FILE_ENTRY },
+            { path: "extra.txt", status: "different" as const, left: { path: "extra.txt", kind: "text" as const }, right: { path: "extra.txt", kind: "text" as const } },
+          ],
+        });
+      }
+      return defaultInvoke(cmd, args);
+    });
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    await user.click(screen.getByRole("tab", { name: /files/i }));
+
+    const rows = Array.from(document.querySelectorAll("button.tree-file"));
+    expect(rows).toHaveLength(2);
+    fireEvent.click(rows[0], cmdOrCtrl());
+    fireEvent.click(rows[1], cmdOrCtrl());
+    fireEvent.contextMenu(rows[0]);
+
+    await user.click(await screen.findByText("Copy 2 files to right"));
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("stage_copy", {
+      from: "left",
+      to: "right",
+      entryPath: "extra.txt",
+    }));
+    expect(invoke).toHaveBeenCalledWith("stage_copy", {
+      from: "left",
+      to: "right",
+      entryPath: "config.json",
+    });
+    expect(await screen.findByText("2 pending")).toBeInTheDocument();
+    expect(screen.getByText("Staged 2 files → right")).toBeInTheDocument();
+  });
+
+  it("reports how many selected rows were staged when one of them fails", async () => {
+    invoke.mockImplementation((cmd, args) => {
+      if (cmd === "compute_diff") {
+        return Promise.resolve({
+          pairs: [
+            { path: "config.json", status: "different" as const, left: FILE_ENTRY, right: FILE_ENTRY },
+            { path: "extra.txt", status: "different" as const, left: { path: "extra.txt", kind: "text" as const }, right: { path: "extra.txt", kind: "text" as const } },
+          ],
+        });
+      }
+      if (cmd === "stage_copy" && args?.entryPath === "extra.txt") {
+        return Promise.reject(new Error("entry is read-only"));
+      }
+      return defaultInvoke(cmd, args);
+    });
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    await user.click(screen.getByRole("tab", { name: /files/i }));
+
+    const rows = Array.from(document.querySelectorAll("button.tree-file"));
+    fireEvent.click(rows[0], cmdOrCtrl());
+    fireEvent.click(rows[1], cmdOrCtrl());
+    fireEvent.contextMenu(rows[0]);
+
+    await user.click(await screen.findByText("Copy 2 files to right"));
+
+    expect(await screen.findByText("Staged 1 of 2 files → right; Error: entry is read-only")).toBeInTheDocument();
+    expect(await screen.findByText("1 pending")).toBeInTheDocument();
+  });
+
   it("offers Apply, Discard staged, and Cancel before replacing a source with target work", async () => {
     const user = userEvent.setup();
     await openLeftAndCreateRightTemp(user);

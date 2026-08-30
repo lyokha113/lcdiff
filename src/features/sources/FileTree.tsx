@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, File, FileArchive, Folder, FolderOpen } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -24,6 +24,7 @@ interface FileTreeProps {
   onInspect: (pair: ComparePair) => void;
   onSelect: (pair: ComparePair) => void;
   onCopy: (from: Side, to: Side, pair: ComparePair) => void;
+  onCopyMany?: (from: Side, to: Side, paths: string[]) => void;
   onUnstage: (entryPath: string) => void;
   onExpandArchive: (fullPath: string) => void;
 }
@@ -58,6 +59,36 @@ function collectExpandablePaths(
     }
   }
   return acc;
+}
+
+interface SelectableRow {
+  path: string;
+  pair: ComparePair;
+}
+
+// Rows the bulk selection may hold: top-level files and archives, in render
+// order. Entries inside an expanded archive (`!/`) belong to that archive's own
+// staging flow and stay out.
+function collectSelectableRows(
+  nodes: TreeNode[],
+  expanded: Set<string>,
+  basePath = "",
+  acc: SelectableRow[] = [],
+): SelectableRow[] {
+  for (const node of nodes) {
+    if (node.kind === "folder") {
+      if (expanded.has(fullPathOf(basePath, node.path))) {
+        collectSelectableRows(node.children, expanded, basePath, acc);
+      }
+      continue;
+    }
+    acc.push({ path: fullPathOf(basePath, node.path), pair: node.pair });
+  }
+  return acc;
+}
+
+function copyManyLabel(count: number, to: Side): string {
+  return `Copy ${count} ${count === 1 ? "file" : "files"} to ${to}`;
 }
 
 export function FileTree(props: FileTreeProps) {
@@ -111,10 +142,64 @@ export function FileTree(props: FileTreeProps) {
       return next;
       });
 
+  const [selection, setSelection] = useState<Set<string>>(() => new Set());
+  const selectionAnchor = useRef<string | undefined>(undefined);
+  const selectableRows = useMemo(() => collectSelectableRows(tree, expanded), [tree, expanded]);
+  const rowOrder = useMemo(() => selectableRows.map((row) => row.path), [selectableRows]);
+  const bulk = useMemo(() => {
+    const toLeft: string[] = [];
+    const toRight: string[] = [];
+    for (const row of selectableRows) {
+      if (!selection.has(row.path)) continue;
+      if (row.pair.right && row.pair.right.kind !== "directory") toLeft.push(row.path);
+      if (row.pair.left && row.pair.left.kind !== "directory") toRight.push(row.path);
+    }
+    return { toLeft, toRight };
+  }, [selectableRows, selection]);
+
+  useEffect(() => {
+    selectionAnchor.current = undefined;
+    setSelection(new Set());
+  }, [pathsKey]);
+
+  // Returns true when the click belongs to the selection gesture and the row
+  // must not run its own inspect/expand behaviour.
+  const activateRow = useCallback((
+    path: string,
+    event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean },
+  ) => {
+    if (event.ctrlKey || event.metaKey) {
+      setSelection((current) => {
+        const next = new Set(current);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
+        return next;
+      });
+      selectionAnchor.current = path;
+      return true;
+    }
+    if (event.shiftKey && selectionAnchor.current) {
+      const anchor = rowOrder.indexOf(selectionAnchor.current);
+      const target = rowOrder.indexOf(path);
+      if (anchor >= 0 && target >= 0) {
+        setSelection(new Set(rowOrder.slice(Math.min(anchor, target), Math.max(anchor, target) + 1)));
+        return true;
+      }
+    }
+    selectionAnchor.current = path;
+    setSelection(new Set());
+    return false;
+  }, [rowOrder]);
+
   const twoPane = mode !== "single";
 
   return (
-    <div className={`tree ${twoPane ? "tree-two-pane" : ""}`}>
+    <div
+      className={`tree ${twoPane ? "tree-two-pane" : ""}`}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") setSelection(new Set());
+      }}
+    >
       {twoPane && (
         <div className="tree-header" aria-hidden="true">
           <span className="tree-half tree-half-left">{leftLabel ?? "Left"}</span>
@@ -143,6 +228,9 @@ export function FileTree(props: FileTreeProps) {
           expanded={expanded}
           onToggle={toggle}
           treeFilter={effectiveTreeFilter}
+          selection={selection}
+          bulk={bulk}
+          activateRow={activateRow}
         />
       ))}
     </div>
@@ -155,6 +243,9 @@ interface NodeProps extends FileTreeProps {
   basePath: string;
   expanded: Set<string>;
   onToggle: (path: string) => void;
+  selection: Set<string>;
+  bulk: { toLeft: string[]; toRight: string[] };
+  activateRow: (path: string, event: MouseEvent) => boolean;
 }
 
 function fullPathOf(basePath: string, nodePath: string): string {
@@ -182,6 +273,26 @@ function SideCell({ present, icon, name, chevron }: {
 const fileChevronSpacer = (
   <span className="tree-chevron tree-chevron-spacer tree-file-chevron-spacer" aria-hidden="true" />
 );
+
+function BulkCopyItems({ bulk, onCopyMany }: {
+  bulk: { toLeft: string[]; toRight: string[] };
+  onCopyMany: (from: Side, to: Side, paths: string[]) => void;
+}) {
+  return (
+    <>
+      {bulk.toLeft.length > 0 && (
+        <ContextMenuItem onSelect={() => onCopyMany("right", "left", bulk.toLeft)}>
+          {copyManyLabel(bulk.toLeft.length, "left")}
+        </ContextMenuItem>
+      )}
+      {bulk.toRight.length > 0 && (
+        <ContextMenuItem onSelect={() => onCopyMany("left", "right", bulk.toRight)}>
+          {copyManyLabel(bulk.toRight.length, "right")}
+        </ContextMenuItem>
+      )}
+    </>
+  );
+}
 
 function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: NodeProps) {
   const { mode } = props;
@@ -231,7 +342,7 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
   const { pair } = node;
   const fullPath = fullPathOf(basePath, node.path);
   const fullPair: ComparePair = basePath ? { ...pair, path: fullPath } : pair;
-  const { selected, stagedEntries, treeFilter, nestedPairs, onInspect, onSelect, onCopy, onUnstage, onExpandArchive } = props;
+  const { selected, stagedEntries, treeFilter, nestedPairs, onInspect, onSelect, onCopy, onCopyMany, onUnstage, onExpandArchive, selection, bulk, activateRow } = props;
   const pres = statusPresentation(pair.status);
   const canStage = mode === "compare";
   const staged = canStage ? stagedEntries[fullPath] : undefined;
@@ -243,6 +354,12 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
   const statusGlyph = twoPane && (
     <span className="status-chip" title={pres.label} aria-label={pres.label}>{pres.glyph}</span>
   );
+  // A row inside a multi-row selection offers the batch instead of the single
+  // copy, so the menu never claims to copy rows the source side does not have.
+  const bulkItems = onCopyMany && selection.size > 1 && selection.has(fullPath)
+    && (bulk.toLeft.length > 0 || bulk.toRight.length > 0)
+    ? <BulkCopyItems bulk={bulk} onCopyMany={onCopyMany} />
+    : null;
 
   if (isArchiveKind(pair)) {
     const open = expanded.has(fullPath);
@@ -254,9 +371,10 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
           <ContextMenuTrigger asChild>
             <button
               type="button"
-              className={`tree-row tree-folder ${pair.status}`}
+              className={`tree-row tree-folder ${pair.status} ${selection.has(fullPath) ? "selected" : ""}`}
               aria-expanded={open}
-              onClick={() => {
+              onClick={(event) => {
+                if (!basePath && activateRow(fullPath, event)) return;
                 if (!open && children === undefined) onExpandArchive(fullPath);
                 onToggle(fullPath);
               }}
@@ -285,12 +403,16 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
           </ContextMenuTrigger>
           {canStage && (
             <ContextMenuContent>
-              <ContextMenuItem disabled={!pair.right} onSelect={() => onCopy("right", "left", fullPair)}>
-                Copy to left
-              </ContextMenuItem>
-              <ContextMenuItem disabled={!pair.left} onSelect={() => onCopy("left", "right", fullPair)}>
-                Copy to right
-              </ContextMenuItem>
+              {bulkItems ?? (
+                <>
+                  <ContextMenuItem disabled={!pair.right} onSelect={() => onCopy("right", "left", fullPair)}>
+                    Copy to left
+                  </ContextMenuItem>
+                  <ContextMenuItem disabled={!pair.left} onSelect={() => onCopy("left", "right", fullPair)}>
+                    Copy to right
+                  </ContextMenuItem>
+                </>
+              )}
               <ContextMenuSeparator />
               <ContextMenuItem disabled={!staged} onSelect={() => onUnstage(fullPath)}>
                 Unstage
@@ -314,8 +436,11 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
         <button
           type="button"
           style={twoPane ? undefined : indent}
-          className={`tree-row tree-file ${pair.status} ${selected?.path === fullPath ? "selected" : ""}`}
-          onClick={() => onInspect(fullPair)}
+          className={`tree-row tree-file ${pair.status} ${selected?.path === fullPath || selection.has(fullPath) ? "selected" : ""}`}
+          onClick={(event) => {
+            if (!basePath && activateRow(fullPath, event)) return;
+            onInspect(fullPair);
+          }}
           onContextMenu={() => onSelect(fullPair)}
         >
           <span className="tree-half tree-half-left" style={twoPane ? halfIndent : undefined}>
@@ -342,12 +467,16 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
       </ContextMenuTrigger>
       {canStage && (
         <ContextMenuContent>
-          <ContextMenuItem disabled={!pair.right || pair.right.kind === "directory"} onSelect={() => onCopy("right", "left", fullPair)}>
-            Copy to left
-          </ContextMenuItem>
-          <ContextMenuItem disabled={!pair.left || pair.left.kind === "directory"} onSelect={() => onCopy("left", "right", fullPair)}>
-            Copy to right
-          </ContextMenuItem>
+          {bulkItems ?? (
+            <>
+              <ContextMenuItem disabled={!pair.right || pair.right.kind === "directory"} onSelect={() => onCopy("right", "left", fullPair)}>
+                Copy to left
+              </ContextMenuItem>
+              <ContextMenuItem disabled={!pair.left || pair.left.kind === "directory"} onSelect={() => onCopy("left", "right", fullPair)}>
+                Copy to right
+              </ContextMenuItem>
+            </>
+          )}
           <ContextMenuSeparator />
           <ContextMenuItem disabled={!staged} onSelect={() => onUnstage(fullPath)}>
             Unstage

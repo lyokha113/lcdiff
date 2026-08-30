@@ -219,3 +219,121 @@ describe("FileTree", () => {
     expect(screen.getByText("Same.class")).toBeInTheDocument();
   });
 });
+
+describe("FileTree bulk selection", () => {
+  const bulkPairs: ComparePair[] = [
+    { path: "a.txt", status: "different", left: { path: "a.txt", kind: "text" }, right: { path: "a.txt", kind: "text" } },
+    { path: "b.txt", status: "different", left: { path: "b.txt", kind: "text" }, right: { path: "b.txt", kind: "text" } },
+    { path: "only-left.txt", status: "onlyLeft", left: { path: "only-left.txt", kind: "text" } },
+  ];
+
+  function setupBulk(overrides = {}) {
+    const props = {
+      visiblePairs: bulkPairs, selected: undefined, stagedEntries: {}, mode: "compare" as const,
+      treeFilter: "all" as const, nestedPairs: {}, onExpandArchive: vi.fn(),
+      onInspect: vi.fn(), onSelect: vi.fn(), onCopy: vi.fn(), onUnstage: vi.fn(), onCopyMany: vi.fn(),
+      ...overrides,
+    };
+    return { ...render(<FileTree {...props} />), props };
+  }
+
+  // Two-pane rows render the name once per side, so the first match is the row.
+  const rowOf = (name: string) => screen.getAllByText(name)[0].closest("button")!;
+
+  it("adds rows to the selection with Ctrl/Cmd-click without inspecting them", () => {
+    const { props } = setupBulk();
+
+    fireEvent.click(rowOf("a.txt"), { ctrlKey: true });
+    fireEvent.click(rowOf("b.txt"), { metaKey: true });
+
+    expect(props.onInspect).not.toHaveBeenCalled();
+    expect(rowOf("a.txt").className).toContain("selected");
+    expect(rowOf("b.txt").className).toContain("selected");
+
+    fireEvent.click(rowOf("a.txt"), { ctrlKey: true });
+    expect(rowOf("a.txt").className).not.toContain("selected");
+    expect(rowOf("b.txt").className).toContain("selected");
+  });
+
+  it("replaces the selection on a plain click", () => {
+    const { props } = setupBulk();
+
+    fireEvent.click(rowOf("a.txt"), { ctrlKey: true });
+    fireEvent.click(rowOf("b.txt"), { ctrlKey: true });
+    fireEvent.click(rowOf("a.txt"));
+
+    expect(props.onInspect).toHaveBeenCalledTimes(1);
+    expect(rowOf("b.txt").className).not.toContain("selected");
+  });
+
+  it("selects the range between the anchor and a Shift-clicked row", () => {
+    const { props } = setupBulk();
+
+    fireEvent.click(rowOf("a.txt"));
+    fireEvent.click(rowOf("b.txt"), { shiftKey: true });
+
+    expect(props.onInspect).toHaveBeenCalledTimes(1);
+    expect(rowOf("b.txt").className).toContain("selected");
+  });
+
+  it("offers a bulk copy sized to the rows that have the source side", async () => {
+    const { props } = setupBulk();
+
+    fireEvent.click(rowOf("a.txt"), { ctrlKey: true });
+    fireEvent.click(rowOf("only-left.txt"), { ctrlKey: true });
+    fireEvent.contextMenu(rowOf("a.txt"));
+
+    expect(await screen.findByText("Copy 2 files to right")).toBeInTheDocument();
+    expect(screen.getByText("Copy 1 file to left")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByText("Copy 2 files to right"));
+    expect(props.onCopyMany).toHaveBeenCalledWith("left", "right", ["a.txt", "only-left.txt"]);
+    expect(props.onCopy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the single-file menu for a row outside the selection", async () => {
+    const { props } = setupBulk();
+
+    fireEvent.click(rowOf("a.txt"), { ctrlKey: true });
+    fireEvent.contextMenu(rowOf("b.txt"));
+
+    expect(await screen.findByText("Copy to right")).toBeInTheDocument();
+    expect(screen.queryByText(/files to right/)).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByText("Copy to right"));
+    expect(props.onCopy).toHaveBeenCalledWith("left", "right", expect.objectContaining({ path: "b.txt" }));
+  });
+
+  it("clears the selection on Escape", () => {
+    setupBulk();
+
+    fireEvent.click(rowOf("a.txt"), { ctrlKey: true });
+    fireEvent.keyDown(rowOf("a.txt"), { key: "Escape" });
+
+    expect(rowOf("a.txt").className).not.toContain("selected");
+  });
+
+  it("bulk-selects archive rows but not the entries inside them", () => {
+    const nested: ComparePair[] = [
+      { path: "app.jar", status: "different", left: { path: "app.jar", kind: "archive" }, right: { path: "app.jar", kind: "archive" } },
+      { path: "top.txt", status: "different", left: { path: "top.txt", kind: "text" }, right: { path: "top.txt", kind: "text" } },
+    ];
+    const { props } = setupBulk({
+      visiblePairs: nested,
+      nestedPairs: {
+        "app.jar": [
+          { path: "inside.txt", status: "different", left: { path: "inside.txt", kind: "text" }, right: { path: "inside.txt", kind: "text" } },
+        ],
+      },
+    });
+
+    fireEvent.click(rowOf("app.jar"));
+    fireEvent.click(rowOf("inside.txt"), { ctrlKey: true });
+    fireEvent.click(rowOf("app.jar"), { ctrlKey: true });
+    fireEvent.click(rowOf("top.txt"), { ctrlKey: true });
+    fireEvent.contextMenu(rowOf("app.jar"));
+
+    expect(rowOf("inside.txt").className).not.toContain("selected");
+    expect(screen.getByText("Copy 2 files to right")).toBeInTheDocument();
+  });
+});
