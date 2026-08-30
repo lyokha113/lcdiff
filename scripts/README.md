@@ -13,6 +13,7 @@ Platform verifiers (run on the relevant host):
 
 - `verify-macos-distribution.sh` — macOS distribution checks.
 - `verify-windows-platform.ps1` — Windows platform checks.
+- `verify-windows-sidecar-shutdown.test.ps1` — unit check for the sidecar process-tree filter; run with `pwsh -File` anywhere PowerShell 7 runs.
 - `verify-linux-display-matrix.sh` — Linux Wayland/X11 display matrix.
 
 ## Sidecar
