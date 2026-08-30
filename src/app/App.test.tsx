@@ -3911,6 +3911,13 @@ describe("App file-merge wiring", () => {
     });
     expect(await screen.findByText("2 pending")).toBeInTheDocument();
     expect(screen.getByText("Staged 2 files → right")).toBeInTheDocument();
+
+    await user.click(await screen.findByLabelText(/^Save to archive/));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("commit_merge", {
+      targetSide: "right",
+      backup: false,
+      confirmSigned: false,
+    }));
   });
 
   it("reports how many selected rows were staged when one of them fails", async () => {

@@ -176,6 +176,10 @@ packaging where supported.
   changes only Free text drafts.
 - `MergePlan` remains the only write path. Original entry bytes are staged and
   saved atomically with optional backup; signed targets require confirmation.
+- A directory source ignores `.DS_Store` in both its entry index and its
+  on-disk fingerprint: Finder rewrites that file while a folder is merely
+  being browsed, which would otherwise block every commit as "changed since
+  it was opened".
 - `state.rs` owns the temporary merge session, filesystem creation/apply/save/
   discard operations, and recovery. `commands/temp_merge.rs` only adapts the
   stable Tauri commands; `useTempMergeController` owns frontend intent/state.

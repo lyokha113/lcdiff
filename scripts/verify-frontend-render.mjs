@@ -1377,6 +1377,29 @@ try {
   await mockedPage.getByRole("button", { name: "View mode" }).click();
   const stagedNavDialog = mockedPage.getByRole("dialog", { name: "Unsaved changes" });
   await stagedNavDialog.locator("text=switching to View mode").waitFor({ timeout: 5_000 });
+  // The panel must sit in the middle of the window, not drift to an edge.
+  const navDialogBox = await stagedNavDialog.boundingBox();
+  const navViewport = mockedPage.viewportSize();
+  if (
+    !navDialogBox ||
+    Math.abs(navDialogBox.x + navDialogBox.width / 2 - navViewport.width / 2) > 4 ||
+    Math.abs(navDialogBox.y + navDialogBox.height / 2 - navViewport.height / 2) > 4
+  ) {
+    throw new Error(`unsaved-changes dialog is not centred: ${JSON.stringify(navDialogBox)}`);
+  }
+  const navButtonLabels = ["Cancel", "Discard and continue", "Save and continue"];
+  const navButtonBoxes = [];
+  for (const label of navButtonLabels) {
+    const box = await stagedNavDialog.getByRole("button", { name: label }).boundingBox();
+    if (!box) throw new Error(`unsaved-changes dialog is missing the ${label} button`);
+    navButtonBoxes.push(box);
+    if (box.x < navDialogBox.x || box.x + box.width > navDialogBox.x + navDialogBox.width) {
+      throw new Error(`unsaved-changes dialog action overflows the panel: ${label}`);
+    }
+  }
+  if (navButtonBoxes.some((box) => Math.abs(box.y - navButtonBoxes[0].y) > 2)) {
+    throw new Error("unsaved-changes dialog wraps its actions onto multiple rows");
+  }
   await stagedNavDialog.getByRole("button", { name: "Cancel" }).click();
   await stagedNavDialog.waitFor({ state: "detached", timeout: 5_000 });
 
@@ -1414,6 +1437,18 @@ try {
   await mockedPage.getByRole("button", { name: "Collapse all folders", exact: true }).waitFor({ timeout: 5_000 });
   const viewEntryRow = mockedPage.locator(".tree-file", { hasText: "ViewOnly.class" });
   await viewEntryRow.waitFor({ timeout: 5_000 });
+  // View has one source, so every entry is "onlyLeft": the diff status colour
+  // must not leak in and paint the whole tree green.
+  const viewRowColour = await viewEntryRow.evaluate((row) => ({
+    name: getComputedStyle(row.querySelector(".tree-name")).color,
+    status: getComputedStyle(row).getPropertyValue("--status-left-text").trim(),
+  }));
+  const statusRgb = (([r, g, b]) => `rgb(${r}, ${g}, ${b})`)(
+    viewRowColour.status.replace("#", "").match(/.{2}/g).map((pair) => parseInt(pair, 16)),
+  );
+  if (viewRowColour.name === statusRgb) {
+    throw new Error(`View mode paints tree entries with the diff status colour: ${statusRgb}`);
+  }
   await viewEntryRow.click();
   await mockedPage.getByRole("tab", { name: /ViewOnly\.class/ }).waitFor({ timeout: 5_000 });
   await mockedPage.locator("text=class ViewOnly").waitFor({ timeout: 5_000 });

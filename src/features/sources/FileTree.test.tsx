@@ -304,6 +304,31 @@ describe("FileTree bulk selection", () => {
     expect(props.onCopy).toHaveBeenCalledWith("left", "right", expect.objectContaining({ path: "b.txt" }));
   });
 
+  it("hands an archive row to the app as the selection on a plain click", () => {
+    const jar: ComparePair = {
+      path: "app.jar",
+      status: "different",
+      left: { path: "app.jar", kind: "archive" },
+      right: { path: "app.jar", kind: "archive" },
+    };
+    const { props } = setupBulk({ visiblePairs: [jar], selected: bulkPairs[0] });
+
+    fireEvent.click(rowOf("app.jar"));
+
+    expect(props.onSelect).toHaveBeenCalledWith(expect.objectContaining({ path: "app.jar" }));
+  });
+
+  it("hides the single-selection highlight while a bulk selection is active", () => {
+    setupBulk({ selected: bulkPairs[0] });
+
+    expect(rowOf("a.txt").className).toContain("selected");
+
+    fireEvent.click(rowOf("b.txt"), { ctrlKey: true });
+
+    expect(rowOf("a.txt").className).not.toContain("selected");
+    expect(rowOf("b.txt").className).toContain("selected");
+  });
+
   it("clears the selection on Escape", () => {
     setupBulk();
 

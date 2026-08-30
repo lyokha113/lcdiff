@@ -2575,7 +2575,7 @@ export function App() {
         </DialogContent>
       </Dialog>
       <Dialog open={stagedNavConfirm !== null} onOpenChange={(open) => !open && setStagedNavConfirm(null)}>
-        <DialogContent>
+        <DialogContent className="staged-nav-dialog">
           <DialogHeader>
             <DialogTitle>Unsaved changes</DialogTitle>
             {stagedNavConfirm && stagedTarget && (

@@ -101,6 +101,27 @@ fn opens_directory_as_entry_source() {
 }
 
 #[test]
+fn folder_furniture_neither_indexes_nor_invalidates_the_source() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("work");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("readme.txt"), b"hello folder").unwrap();
+    fs::write(source.join(".DS_Store"), b"stale").unwrap();
+
+    let archive = Archive::open(source.to_string_lossy()).unwrap();
+    assert!(archive.entry(".DS_Store").is_none());
+
+    // Finder rewriting .DS_Store while the folder is merely being browsed must
+    // not make the source look edited, or every save is blocked.
+    fs::write(source.join(".DS_Store"), b"much longer and newer").unwrap();
+    assert!(!archive.changed_on_disk().unwrap());
+
+    // A real change still has to be detected.
+    fs::write(source.join("readme.txt"), b"changed for real").unwrap();
+    assert!(archive.changed_on_disk().unwrap());
+}
+
+#[test]
 fn compares_by_path_crc_and_size() {
     let dir = tempdir().unwrap();
     let left_path = dir.path().join("left.jar");

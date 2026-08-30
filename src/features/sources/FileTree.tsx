@@ -354,6 +354,9 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
   const statusGlyph = twoPane && (
     <span className="status-chip" title={pres.label} aria-label={pres.label}>{pres.glyph}</span>
   );
+  // While a bulk selection is active it owns the highlight, otherwise the row
+  // the app has open stays marked and a two-row selection looks like three.
+  const marked = selection.size > 0 ? selection.has(fullPath) : selected?.path === fullPath;
   // A row inside a multi-row selection offers the batch instead of the single
   // copy, so the menu never claims to copy rows the source side does not have.
   const bulkItems = onCopyMany && selection.size > 1 && selection.has(fullPath)
@@ -371,10 +374,13 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
           <ContextMenuTrigger asChild>
             <button
               type="button"
-              className={`tree-row tree-folder ${pair.status} ${selection.has(fullPath) ? "selected" : ""}`}
+              className={`tree-row tree-folder ${pair.status} ${marked ? "selected" : ""}`}
               aria-expanded={open}
               onClick={(event) => {
                 if (!basePath && activateRow(fullPath, event)) return;
+                // An archive row owns no diff, so it takes the highlight by
+                // becoming the app's selection instead of keeping the old one.
+                onSelect(fullPair);
                 if (!open && children === undefined) onExpandArchive(fullPath);
                 onToggle(fullPath);
               }}
@@ -436,7 +442,7 @@ function FileTreeNode({ node, depth, basePath, expanded, onToggle, ...props }: N
         <button
           type="button"
           style={twoPane ? undefined : indent}
-          className={`tree-row tree-file ${pair.status} ${selected?.path === fullPath || selection.has(fullPath) ? "selected" : ""}`}
+          className={`tree-row tree-file ${pair.status} ${marked ? "selected" : ""}`}
           onClick={(event) => {
             if (!basePath && activateRow(fullPath, event)) return;
             onInspect(fullPair);

@@ -4904,6 +4904,38 @@ mod tests {
     }
 
     #[test]
+    fn bulk_copy_between_directories_commits_every_staged_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("work");
+        let right = dir.path().join("work copy");
+        std::fs::create_dir_all(left.join("Lib")).unwrap();
+        std::fs::create_dir_all(right.join("Lib")).unwrap();
+        std::fs::write(left.join("buildinfo.txt"), b"new").unwrap();
+        std::fs::write(left.join("Lib").join("SPatch.jar"), b"new-jar").unwrap();
+        std::fs::write(left.join("Lib").join("only-left.txt"), b"only").unwrap();
+        std::fs::write(right.join("buildinfo.txt"), b"old").unwrap();
+        std::fs::write(right.join("Lib").join("SPatch.jar"), b"old-jar").unwrap();
+
+        let mut state = AppState::default();
+        state
+            .install_archive(Archive::open(left.to_string_lossy()).unwrap(), Side::Left)
+            .unwrap();
+        state
+            .install_archive(Archive::open(right.to_string_lossy()).unwrap(), Side::Right)
+            .unwrap();
+
+        for path in ["buildinfo.txt", "Lib/SPatch.jar", "Lib/only-left.txt"] {
+            state.stage_copy(Side::Left, Side::Right, path).unwrap();
+        }
+        let result = state.commit_merge(Side::Right, false, false).unwrap();
+
+        assert_eq!(result.copied_entries, 3);
+        assert_eq!(std::fs::read(right.join("buildinfo.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(right.join("Lib").join("SPatch.jar")).unwrap(), b"new-jar");
+        assert_eq!(std::fs::read(right.join("Lib").join("only-left.txt")).unwrap(), b"only");
+    }
+
+    #[test]
     fn side_aware_unstage_removes_only_that_side() {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("config.json"); // same basename on purpose

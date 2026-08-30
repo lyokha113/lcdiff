@@ -259,6 +259,13 @@ struct DirectoryFingerprint {
     modified: Option<SystemTime>,
 }
 
+/// Finder rewrites `.DS_Store` just by showing a folder. It is neither a
+/// diffable entry nor part of the on-disk fingerprint, otherwise merely
+/// browsing the folder in Finder blocks the save with "changed since opened".
+fn is_folder_furniture(name: &std::ffi::OsStr) -> bool {
+    name == std::ffi::OsStr::new(".DS_Store")
+}
+
 fn index_directory(
     root: &Path,
     directory: &Path,
@@ -268,6 +275,9 @@ fn index_directory(
     let mut children = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
     children.sort_by_key(|entry| entry.file_name());
     for child in children {
+        if is_folder_furniture(&child.file_name()) {
+            continue;
+        }
         let metadata = child.metadata()?;
         let file_type = child.file_type()?;
         if file_type.is_symlink() {
@@ -330,6 +340,9 @@ fn accumulate_directory_fingerprint(
     let mut children = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
     children.sort_by_key(|entry| entry.file_name());
     for child in children {
+        if is_folder_furniture(&child.file_name()) {
+            continue;
+        }
         let file_type = child.file_type()?;
         if file_type.is_symlink() {
             continue;
