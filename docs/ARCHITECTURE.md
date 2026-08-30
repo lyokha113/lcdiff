@@ -242,6 +242,14 @@ results. A result is created only when the user confirms comparison, and
 confirmed results are stored in local temporary history with a fixed limit and
 clear action.
 
+Leaving a workspace that holds staged work - changing mode, or switching or
+closing the active View source - opens a confirmation offering Save and
+continue, Discard and continue, or Cancel. The navigation runs only once the
+staged target is gone, so a slow save or a chained signed-archive confirmation
+cannot switch away from work that was never written. Batch opens, such as
+dropping several archives while staged, stay a per-entry status message because
+each blocked path is reported on its own.
+
 Startup and workspace motion use CSS animations and transitions, while reduced
 motion suppresses nonessential animation. Geist and JetBrains Mono remain
 self-hosted so the desktop bundle renders offline.

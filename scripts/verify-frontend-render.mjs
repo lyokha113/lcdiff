@@ -1362,9 +1362,12 @@ try {
   await mockedPage.locator("text=00000000  de ad be ef").waitFor({ timeout: 5_000 });
   await mockedPage.locator("text=00000000  fe ed fa ce").waitFor({ timeout: 5_000 });
 
-  // Single-mode switch guard: blocked while staged.
+  // Single-mode switch guard: asked to save or discard while staged.
   await mockedPage.getByRole("button", { name: "View mode" }).click();
-  await mockedPage.locator("text=Save or clear unsaved changes before switching to View mode.").waitFor({ timeout: 5_000 });
+  const stagedNavDialog = mockedPage.getByRole("dialog", { name: "Unsaved changes" });
+  await stagedNavDialog.locator("text=switching to View mode").waitFor({ timeout: 5_000 });
+  await stagedNavDialog.getByRole("button", { name: "Cancel" }).click();
+  await stagedNavDialog.waitFor({ state: "detached", timeout: 5_000 });
 
   // Clear staged (MenuBar icon button): badges gone.
   await mockedPage.getByRole("button", { name: "Clear staged", exact: true }).click();

@@ -2330,6 +2330,124 @@ describe("App file-merge wiring", () => {
     expect(screen.queryByText("1 pending")).not.toBeInTheDocument();
   });
 
+  it("asks to save or discard before leaving Compare with staged changes", async () => {
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    await waitFor(() => expect(diffModelChangeHandlers.left).toBeDefined());
+
+    buffers.left = "staged before a mode switch";
+    await act(async () => {
+      diffModelChangeHandlers.left?.({ isFlush: false });
+      await Promise.resolve();
+    });
+
+    await user.click(screen.getByRole("button", { name: "View mode" }));
+    const dialog = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(within(dialog).getByText(/switching to View mode/)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("1 pending")).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("clear_staged");
+  });
+
+  it("discards staged changes and continues to Free text when confirmed", async () => {
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    await waitFor(() => expect(diffModelChangeHandlers.left).toBeDefined());
+
+    buffers.left = "staged before free text";
+    await act(async () => {
+      diffModelChangeHandlers.left?.({ isFlush: false });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText("1 pending")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Text mode" }));
+    const dialog = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(within(dialog).getByText(/switching to Free text/)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Discard and continue" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("clear_staged"));
+    expect(await screen.findByText(/Free text is ready/)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByText("1 pending")).not.toBeInTheDocument();
+  });
+
+  it("keeps the dialog open when discarding staged changes fails", async () => {
+    const user = userEvent.setup();
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "clear_staged") throw new Error("discard failed");
+      return defaultInvoke(cmd, args);
+    });
+    await driveIntoFileCompare(user);
+    await waitFor(() => expect(diffModelChangeHandlers.left).toBeDefined());
+
+    buffers.left = "staged before a failed discard";
+    await act(async () => {
+      diffModelChangeHandlers.left?.({ isFlush: false });
+      await Promise.resolve();
+    });
+
+    await user.click(screen.getByRole("button", { name: "View mode" }));
+    const dialog = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    await user.click(within(dialog).getByRole("button", { name: "Discard and continue" }));
+
+    expect(await screen.findByText("Error: discard failed")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Unsaved changes" })).toBeInTheDocument();
+    expect(screen.getByText("1 pending")).toBeInTheDocument();
+  });
+
+  it("saves staged View edits before switching to Compare when confirmed", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    fireEvent.change(await screen.findByTestId("editor"), { target: { value: "edited before switching" } });
+    await waitFor(() => expect(screen.getByLabelText("Save to archive (1)")).toBeEnabled());
+
+    await user.click(screen.getByRole("button", { name: "Compare mode" }));
+    const dialog = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(within(dialog).getByText(/switching to Compare mode/)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(invoke.mock.calls.some(([cmd]) => cmd === "commit_view")).toBe(true));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(await screen.findByLabelText("Change right source")).toBeInTheDocument();
+  });
+
+  it("asks before switching or closing a View source with staged changes", async () => {
+    const user = userEvent.setup();
+    chooseFile
+      .mockResolvedValueOnce("/tmp/alpha.jar")
+      .mockResolvedValueOnce("/tmp/beta.jar");
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await browseViewSource(user);
+    await user.click(await screen.findByRole("tab", { name: /alpha\.jar/ }));
+    await user.click(await screen.findByText("alpha.json"));
+    fireEvent.change(await screen.findByTestId("editor"), { target: { value: "staged in alpha" } });
+    await waitFor(() => expect(screen.getByLabelText("Save to archive (1)")).toBeEnabled());
+
+    await user.click(screen.getByRole("tab", { name: /beta\.jar/ }));
+    const switchDialog = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(within(switchDialog).getByText(/switching View sources/)).toBeInTheDocument();
+    await user.click(within(switchDialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("tab", { name: /alpha\.jar/ })).toHaveAttribute("aria-selected", "true");
+
+    await user.click(screen.getByLabelText("Close /tmp/alpha.jar"));
+    const closeDialog = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(within(closeDialog).getByText(/closing this View source/)).toBeInTheDocument();
+    await user.click(within(closeDialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("tab", { name: /alpha\.jar/ })).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("close_view_source", expect.anything());
+  });
+
   it("surfaces a failed View unstage while retaining the pending edit", async () => {
     const user = userEvent.setup();
     chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");

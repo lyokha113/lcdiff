@@ -389,6 +389,22 @@ export function App() {
     busy: tempMerge.busy,
   };
   pendingTempSourceChangeRef.current = pendingTempSourceChange;
+
+  const [stagedNavConfirm, setStagedNavConfirm] = useState<{
+    detail: string;
+    proceed: () => void;
+  } | null>(null);
+
+  // Run the deferred navigation only once the staged work is really gone: `save`
+  // is async and a signed archive chains into its own confirmation, while a failed
+  // save must leave the dialog open instead of switching out from under the user.
+  useEffect(() => {
+    if (stagedNavConfirm && !stagedTarget) {
+      const { proceed } = stagedNavConfirm;
+      setStagedNavConfirm(null);
+      proceed();
+    }
+  }, [stagedNavConfirm, stagedTarget]);
   if (tempMerge.session) tempTargetSideRef.current = tempMerge.session.targetSide;
   const tempSavePickerIdentity = tempMerge.session
     ? [
@@ -842,27 +858,30 @@ export function App() {
       setMessage("Discard the temporary target before switching to Free text.");
       return;
     }
+    const proceedTextMode = () => {
+      modeRef.current = "text";
+      viewRequestGenerationRef.current += 1;
+      viewDropGenerationRef.current += 1;
+      searchStreamId.current += 1;
+      cancelableSearchActiveRef.current = false;
+      setSearching(false);
+      setSearchOpen(false);
+      setMode("text");
+      setTourStep(hasSeenOnboarding("text") ? null : 0);
+      setView("workspace");
+      resetWorkspace({ preserveState: true });
+      setQuery("");
+      setSearchPaths(undefined);
+      setSearchResults([]);
+      setSelectedSearchResult(undefined);
+      void cancelDeepSearchCommand().catch(() => undefined);
+      setMessage("Free text is ready. Edit both sides, then compare when you want a result.");
+    };
     if (stagedTarget) {
-      setMessage("Save or clear unsaved changes before switching to Free text.");
+      setStagedNavConfirm({ detail: "switching to Free text", proceed: proceedTextMode });
       return;
     }
-    modeRef.current = "text";
-    viewRequestGenerationRef.current += 1;
-    viewDropGenerationRef.current += 1;
-    searchStreamId.current += 1;
-    cancelableSearchActiveRef.current = false;
-    setSearching(false);
-    setSearchOpen(false);
-    setMode("text");
-    setTourStep(hasSeenOnboarding("text") ? null : 0);
-    setView("workspace");
-    resetWorkspace({ preserveState: true });
-    setQuery("");
-    setSearchPaths(undefined);
-    setSearchResults([]);
-    setSelectedSearchResult(undefined);
-    void cancelDeepSearchCommand().catch(() => undefined);
-    setMessage("Free text is ready. Edit both sides, then compare when you want a result.");
+    proceedTextMode();
   }, [resetWorkspace, stagedTarget]);
 
   const openFromOs = useCallback((path: string) => {
@@ -1130,29 +1149,35 @@ export function App() {
   }
 
   function selectViewSource(sourceId: string) {
+    const proceed = () => {
+      viewRequestGenerationRef.current += 1;
+      viewDropGenerationRef.current += 1;
+      activeViewSourceIdRef.current = sourceId;
+      clearViewSearchState(cancelableSearchActiveRef.current);
+      selectWorkspaceViewSource(sourceId);
+      setSelectedSearchResult(undefined);
+    };
     if (stagedTarget && sourceId !== activeViewSource?.id) {
-      setMessage("Save or clear unsaved changes before switching View sources.");
+      setStagedNavConfirm({ detail: "switching View sources", proceed });
       return;
     }
-    viewRequestGenerationRef.current += 1;
-    viewDropGenerationRef.current += 1;
-    activeViewSourceIdRef.current = sourceId;
-    clearViewSearchState(cancelableSearchActiveRef.current);
-    selectWorkspaceViewSource(sourceId);
-    setSelectedSearchResult(undefined);
+    proceed();
   }
 
   function closeViewSourceTab(sourceId: string) {
+    const proceed = () => {
+      viewRequestGenerationRef.current += 1;
+      viewDropGenerationRef.current += 1;
+      void closeViewSourceCommand(sourceId).catch(() => undefined);
+      const { closedActive, nextSourceId } = closeWorkspaceViewSourceTab(sourceId);
+      activeViewSourceIdRef.current = nextSourceId;
+      if (closedActive) clearViewSearchState(cancelableSearchActiveRef.current);
+    };
     if (stagedTarget && sourceId === activeViewSource?.id) {
-      setMessage("Save or clear unsaved changes before closing this View source.");
+      setStagedNavConfirm({ detail: "closing this View source", proceed });
       return;
     }
-    viewRequestGenerationRef.current += 1;
-    viewDropGenerationRef.current += 1;
-    void closeViewSourceCommand(sourceId).catch(() => undefined);
-    const { closedActive, nextSourceId } = closeWorkspaceViewSourceTab(sourceId);
-    activeViewSourceIdRef.current = nextSourceId;
-    if (closedActive) clearViewSearchState(cancelableSearchActiveRef.current);
+    proceed();
   }
 
   function pickMode(next: Mode) {
@@ -1207,33 +1232,40 @@ export function App() {
       return;
     }
     if (next !== mode && stagedTarget) {
-      setMessage(`Save or clear unsaved changes before switching to ${next === "single" ? "View" : "Compare"} mode.`);
+      setStagedNavConfirm({
+        detail: `switching to ${next === "single" ? "View" : "Compare"} mode`,
+        proceed,
+      });
       return;
     }
-    if (mode === "compare" && next !== "compare") {
-      resetWorkspace({ preserveState: true });
+    proceed();
+
+    function proceed() {
+      if (mode === "compare" && next !== "compare") {
+        resetWorkspace({ preserveState: true });
+      }
+      modeRef.current = next;
+      viewRequestGenerationRef.current += 1;
+      viewDropGenerationRef.current += 1;
+      if (mode === "single" || next === "single") clearViewSearchState(cancelableSearchActiveRef.current);
+      if ((mode === "compare" || mode === "text") && next === "single") {
+        setSearchPaths(undefined);
+        setSearchResults([]);
+        setSelectedSearchResult(undefined);
+      }
+      if (mode === "single" && next === "compare") {
+        setSearchPaths(undefined);
+        setSearchResults([]);
+        setSelectedSearchResult(undefined);
+      }
+      if (mode === "text") {
+        setSearchPaths(undefined);
+        setSearchResults([]);
+        setSelectedSearchResult(undefined);
+      }
+      setMode(next);
+      setTourStep(hasSeenOnboarding(next) ? null : 0);
     }
-    modeRef.current = next;
-    viewRequestGenerationRef.current += 1;
-    viewDropGenerationRef.current += 1;
-    if (mode === "single" || next === "single") clearViewSearchState(cancelableSearchActiveRef.current);
-    if ((mode === "compare" || mode === "text") && next === "single") {
-      setSearchPaths(undefined);
-      setSearchResults([]);
-      setSelectedSearchResult(undefined);
-    }
-    if (mode === "single" && next === "compare") {
-      setSearchPaths(undefined);
-      setSearchResults([]);
-      setSelectedSearchResult(undefined);
-    }
-    if (mode === "text") {
-      setSearchPaths(undefined);
-      setSearchResults([]);
-      setSelectedSearchResult(undefined);
-    }
-    setMode(next);
-    setTourStep(hasSeenOnboarding(next) ? null : 0);
   }
 
   const guardTempTargetMutation = useCallback((target: Side) => {
@@ -2531,6 +2563,31 @@ export function App() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setSignedSavePrompt(undefined)}>Cancel</Button>
             <Button onClick={confirmSignedSave}>Save anyway</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={stagedNavConfirm !== null} onOpenChange={(open) => !open && setStagedNavConfirm(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Unsaved changes</DialogTitle>
+            {stagedNavConfirm && stagedTarget && (
+              <DialogDescription>
+                {Object.keys(stagedEntries).length} unsaved change(s) for the {stagedTarget} side.
+                {" "}Save or discard them before {stagedNavConfirm.detail}.
+              </DialogDescription>
+            )}
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setStagedNavConfirm(null)}>Cancel</Button>
+            <Button
+              variant="outline"
+              onClick={() => void clearStaged().catch((error) => setMessage(String(error)))}
+            >
+              Discard and continue
+            </Button>
+            <Button onClick={() => stagedTarget && void save(stagedTarget)}>
+              Save and continue
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
