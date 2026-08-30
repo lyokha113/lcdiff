@@ -180,6 +180,45 @@ packaging where supported.
   on-disk fingerprint: Finder rewrites that file while a folder is merely
   being browsed, which would otherwise block every commit as "changed since
   it was opened".
+- `read_entry` and `read_view_entry` report `EntryPreview.path` as the path the
+  caller addressed (`lib/inner.jar!/docs/file.txt`), not the leaf inside the
+  resolved archive: the tree, the editor and both staging guards compare on it,
+  and a mismatch drops the edit without a message.
+- Staging never refuses an edit because of what is on disk. It used to compare a
+  SHA-256 `revision` from the preview against the entry bytes and reject a
+  mismatch; that turned every desynchronised preview into a dead save button, so
+  it is gone. View stays correct by reloading instead of by refusing - see the
+  two bullets below - and a command that really fails keeps its message on
+  screen in the problem bar rather than flashing through the status line.
+- Diff status colouring is scoped to `.tree-two-pane` and keyed on `.tree-row`,
+  so an expandable archive is coloured like the loose files beside it while
+  View mode stays neutral (every View entry is `onlyLeft`).
+- `view_source_snapshot` and `commit_view` re-open a View source whose file
+  changed on disk, so a save made from Compare (or Finder) does not leave View
+  unable to commit. They re-open even while edits are staged: the plan holds
+  fully materialised bytes, so refusing only deadlocks the source - every read
+  fails and the commit is rejected as "changed since it was opened". The re-open
+  is the whole staleness defence: the last writer wins, entry by entry.
+- `refresh_side_if_rewritten` does the same for Compare's two `Archive` handles, on
+  every path that reads or writes a side: `compute_diff`, `read_entry`,
+  `stage_write`, `stage_copy` and `commit_merge`. Without it a View save made the
+  Compare target unsaveable - the commit refused with "target archive changed since
+  it was opened" and no later action could clear it.
+- Entering View mode reloads the workspace from disk (`refreshViewEntryAfterModeSwitch`):
+  the tree first (`compute_view_nested_entries`, which re-opens the source on the
+  backend), then the entry under the cursor - falling back to the most recently
+  focused tab when the projection has no active entry. Entry tabs survive a mode
+  switch; their cached previews must not, and a still-staged edit is discarded
+  rather than left pointing at bytes nobody can save. The status bar names what
+  was reloaded and says when it dropped an unsaved edit.
+- Returning to Compare re-inspects the entry it had selected (`compareSelectionRef`,
+  tracked live because saving clears the selection). With no entry of its own it
+  opens nothing: falling back to the first pair made an idle Compare jump to an
+  arbitrary file.
+  `selected`/`preview` belong to whichever mode is on screen, so View leaves
+  Compare with no entry under the cursor - an empty diff, no merge controls, and
+  no way to save. The path is captured on the way out and force-re-read on the way
+  back, which also picks up bytes another mode wrote.
 - `state.rs` owns the temporary merge session, filesystem creation/apply/save/
   discard operations, and recovery. `commands/temp_merge.rs` only adapts the
   stable Tauri commands; `useTempMergeController` owns frontend intent/state.

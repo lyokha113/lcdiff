@@ -21,7 +21,10 @@ pub(crate) use merge::{
 #[cfg(test)]
 pub(crate) use preview::read_text_file_from_path;
 #[cfg(test)]
-pub(crate) use preview::{class_source_path, language_for_path, read_entry_preview};
+pub(crate) use preview::{
+    class_source_path, language_for_path, read_entry_preview, side_entry_preview,
+    view_entry_preview,
+};
 pub(crate) use preview::{
     disassemble, disassemble_view_entry, read_entry, read_text_file, read_view_entry, set_engine,
 };

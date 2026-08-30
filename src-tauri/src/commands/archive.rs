@@ -52,9 +52,13 @@ pub(crate) async fn open_compare_sources(
 #[tauri::command]
 pub(crate) async fn compute_diff(state: State<'_, SharedState>) -> Result<ArchiveDiff, String> {
     let (left, right) = {
-        let state = state
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
+        // The tree has to describe the files as they are now: View can save either
+        // side while Compare holds an older handle on it.
+        state.refresh_side_if_rewritten(Side::Left)?;
+        state.refresh_side_if_rewritten(Side::Right)?;
         (
             state.left.clone().ok_or("left archive is not loaded")?,
             state.right.clone().ok_or("right archive is not loaded")?,
@@ -151,7 +155,7 @@ pub(crate) async fn compute_view_nested_entries(
     state: State<'_, SharedState>,
 ) -> Result<ArchiveDiff, String> {
     let source = {
-        let state = state
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
         state.view_source_snapshot(&source_id)?

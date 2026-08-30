@@ -569,7 +569,7 @@ export function useWorkspaceController({
     const existing = source.entryTabs.find((tab) => tab.entryPath === pair.path);
     if (existing && !force) {
       focusViewTab(pair.path);
-      return;
+      return undefined;
     }
     const sourceId = source.id;
     const requestId = previewRequestId.current + 1;
@@ -593,11 +593,59 @@ export function useWorkspaceController({
         MAX_DIFF_TABS,
       );
     });
+    return nextPreview;
   }, [
     activeViewSource,
     currentViewRequestGeneration,
     focusViewTab,
     isCurrentViewRequest,
+    setViewWorkspace,
+  ]);
+
+  // Another workspace may have rewritten this file while View was closed, and
+  // inspectViewEntry serves cached tabs. Force a re-read of what is on screen and
+  // report the entry whose text actually changed, so the caller can say why the
+  // buffer moved instead of overriding it in silence.
+  const refreshActiveViewEntry = useCallback(async (): Promise<
+    { path: string; changed: boolean } | undefined
+  > => {
+    // A mode switch can leave the projection without an active entry path; the
+    // most recently focused tab is still what the user will see when they land.
+    const tab = activeViewEntryTab ?? latestViewEntryTab(activeViewSource);
+    if (!tab || !activeViewSource) return;
+    const sourceId = activeViewSource.id;
+    const generation = currentViewRequestGeneration();
+    const requestId = previewRequestId.current + 1;
+    previewRequestId.current = requestId;
+    const next = await readViewEntry(sourceId, tab.entryPath);
+    if (previewRequestId.current !== requestId || !isCurrentViewRequest(generation, sourceId)) return;
+    // Deliberately not `inspectViewEntry`: that also writes `selected` and
+    // `activeTab`, which belong to whichever mode is on screen. Overwriting them
+    // from the View reload left Compare focused on an entry its own tabs did not
+    // have, so the diff and its merge controls vanished after a round trip.
+    focusCounter.current += 1;
+    setPreview({ left: next });
+    setEditBuffer(next.content);
+    setViewMode(tab.viewMode);
+    setViewWorkspace((current) =>
+      current.activeSourceId === sourceId
+        ? upsertViewEntryTab(
+            current,
+            sourceId,
+            { ...tab, preview: next, lastFocus: focusCounter.current },
+            MAX_DIFF_TABS,
+          )
+        : current,
+    );
+    return { path: tab.entryPath, changed: next.content !== tab.preview.content };
+  }, [
+    activeViewEntryTab,
+    activeViewSource,
+    currentViewRequestGeneration,
+    isCurrentViewRequest,
+    setEditBuffer,
+    setPreview,
+    setViewMode,
     setViewWorkspace,
   ]);
 
@@ -911,6 +959,7 @@ export function useWorkspaceController({
       activeTab,
       openTabs,
       activeViewSource,
+      activeViewEntryTab,
       expandedPaths,
     },
     actions: {
@@ -924,6 +973,7 @@ export function useWorkspaceController({
       closeViewSourceTab,
       inspect,
       inspectViewEntry,
+      refreshActiveViewEntry,
       closeTab,
       focusRelativeTab,
       closeActiveTab,

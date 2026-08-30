@@ -1459,6 +1459,219 @@ describe("App file-merge wiring", () => {
     expect(screen.getByRole("tab", { name: /c\.jar/ })).toBeInTheDocument();
   });
 
+  it("re-reads the open View entry when returning from Compare mode", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    await waitFor(() => expect(screen.getByTestId("editor")).toBeInTheDocument());
+    const readsBefore = invoke.mock.calls
+      .filter(([cmd, args]) => cmd === "read_view_entry" && args?.entryPath === "alpha.json")
+      .length;
+    expect(readsBefore).toBe(1);
+
+    await switchMode("Compare");
+    await switchMode("View");
+
+    // Compare may have saved new bytes over this file, so the cached preview is
+    // worthless. The tab survives; its content comes back from disk.
+    await waitFor(() =>
+      expect(invoke.mock.calls
+        .filter(([cmd, args]) => cmd === "read_view_entry" && args?.entryPath === "alpha.json")
+        .length).toBeGreaterThan(readsBefore),
+    );
+    expect(screen.getByRole("tab", { name: /alpha\.json/ }))
+      .toHaveAttribute("aria-selected", "true");
+  });
+
+  it("says a View entry was reloaded when its text changed behind the editor", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    await waitFor(() => expect(screen.getByTestId("editor")).toBeInTheDocument());
+
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "read_view_entry" && args?.entryPath === "alpha.json") {
+        return { path: "alpha.json", kind: "text", language: "json", content: "rewritten elsewhere" };
+      }
+      return defaultInvoke(cmd, args);
+    });
+
+    await switchMode("Compare");
+    await switchMode("View");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("editor")).toHaveValue("rewritten elsewhere"),
+    );
+    // The buffer moved on its own; the status bar has to say why.
+    expect(
+      screen.getByText("Reloaded alpha.json from disk - it changed while you were in another mode."),
+    ).toBeInTheDocument();
+  });
+
+  it("stays quiet when returning to View finds the entry unchanged", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    await waitFor(() => expect(screen.getByTestId("editor")).toBeInTheDocument());
+    const treeReadsBefore = invoke.mock.calls
+      .filter(([cmd]) => cmd === "compute_view_nested_entries").length;
+
+    await switchMode("Compare");
+    await switchMode("View");
+    // The tree is what shows stale sizes and dates after another mode rewrote the
+    // file, so it has to be re-read too, not just the entry under the cursor.
+    await waitFor(() =>
+      expect(invoke.mock.calls
+        .filter(([cmd]) => cmd === "compute_view_nested_entries").length).toBeGreaterThan(treeReadsBefore),
+    );
+    await waitFor(() =>
+      expect(invoke.mock.calls
+        .filter(([cmd, args]) => cmd === "read_view_entry" && args?.entryPath === "alpha.json")
+        .length).toBe(2),
+    );
+
+    expect(screen.queryByText(/Reloaded .* from disk/)).not.toBeInTheDocument();
+  });
+
+  /// Two Compare pairs, so an arbitrary fallback is distinguishable from the entry
+  /// the user actually had open.
+  function compareWithTwoPairs() {
+    const firstPair = {
+      path: "a-first.json",
+      status: "different" as const,
+      left: { ...FILE_ENTRY, path: "a-first.json" },
+      right: { ...FILE_ENTRY, path: "a-first.json" },
+    };
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "compute_diff") return { pairs: [firstPair, ...onePairDiff.pairs] };
+      return defaultInvoke(cmd, args);
+    });
+  }
+
+  it("opens nothing when Compare had no entry selected before the View round trip", async () => {
+    const user = userEvent.setup();
+    compareWithTwoPairs();
+    await openCompareWorkspace(user);
+    await user.click(screen.getByLabelText("Change left source"));
+    await user.click(await screen.findByText("Browse file"));
+    await user.click(screen.getByLabelText("Change right source"));
+    await user.click(await screen.findByText("Browse file"));
+    await screen.findAllByText("a-first.json");
+
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    await switchMode("View");
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    await waitFor(() => expect(screen.getByTestId("editor")).toBeInTheDocument());
+
+    invoke.mockClear();
+    await switchMode("Compare");
+    await screen.findAllByText("a-first.json");
+
+    expect(invoke).not.toHaveBeenCalledWith("read_entry", expect.anything());
+  });
+
+  it("restores the entry Compare had selected instead of opening another file", async () => {
+    const user = userEvent.setup();
+    compareWithTwoPairs();
+    await driveIntoFileCompare(user);
+
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    await switchMode("View");
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    await waitFor(() => expect(screen.getByTestId("editor")).toBeInTheDocument());
+
+    invoke.mockClear();
+    await switchMode("Compare");
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("read_entry", expect.objectContaining({ entryPath: "config.json" })),
+    );
+    expect(invoke).not.toHaveBeenCalledWith(
+      "read_entry",
+      expect.objectContaining({ entryPath: "a-first.json" }),
+    );
+  });
+
+  it("keeps Compare saving working after a round trip through View", async () => {
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+
+    await user.click(screen.getByLabelText("Move hunk into left"));
+    await user.click(await screen.findByLabelText(/^Save to archive/));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("commit_merge", expect.anything()));
+
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    await switchMode("View");
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    await waitFor(() => expect(screen.getByTestId("editor")).toBeInTheDocument());
+
+    invoke.mockClear();
+    await switchMode("Compare");
+
+    await user.click(await screen.findByLabelText("Move hunk into left"));
+    await user.click(await screen.findByLabelText(/^Save to archive/));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("commit_merge", expect.anything()));
+  });
+
+  it("keeps a failed View save on screen so the reason can be read", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await user.click(await screen.findByText("alpha.json"));
+    fireEvent.change(await screen.findByTestId("editor"), { target: { value: "typed an edit" } });
+    await waitFor(() => expect(screen.getByLabelText("Save to archive (1)")).toBeEnabled());
+
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "commit_view") {
+        throw new Error("target archive changed since it was opened: /tmp/alpha.jar");
+      }
+      return defaultInvoke(cmd, args);
+    });
+
+    await user.click(screen.getByLabelText("Save to archive (1)"));
+
+    const bar = await waitFor(() => {
+      const element = document.querySelector(".stale-edit-bar");
+      if (!element) throw new Error("the failure flashed past without staying on screen");
+      return element;
+    });
+    expect(bar.textContent).toContain("target archive changed since it was opened");
+    expect(screen.queryByRole("button", { name: "Reload from disk" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Save to archive (1)")).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(document.querySelector(".stale-edit-bar")).toBeNull();
+  });
   it("reports a blocked View drop without counting a staged edit as opened", async () => {
     const user = userEvent.setup();
     Object.defineProperty(window, "__TAURI_INTERNALS__", {
@@ -1954,6 +2167,58 @@ describe("App file-merge wiring", () => {
 
     expect(await screen.findByTestId("editor")).not.toHaveAttribute("readonly");
     expect(screen.getByRole("group", { name: "Save changes" })).toBeInTheDocument();
+  });
+  it("edits and stages an entry that lives inside a nested archive in View mode", async () => {
+    const user = userEvent.setup();
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "compute_view_nested_entries") {
+        return args?.nestedPath === "Lib/SPatch.jar"
+          ? {
+              pairs: [
+                {
+                  path: "config.xml",
+                  status: "onlyLeft" as const,
+                  left: { path: "config.xml", kind: "text" as const },
+                },
+              ],
+            }
+          : {
+              pairs: [
+                {
+                  path: "Lib/SPatch.jar",
+                  status: "onlyLeft" as const,
+                  left: { path: "Lib/SPatch.jar", kind: "archive" as const },
+                },
+              ],
+            };
+      }
+      return defaultInvoke(cmd, args);
+    });
+    chooseFile.mockResolvedValueOnce("/tmp/outer.jar");
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await user.click(await screen.findByText("Lib"));
+    await user.click(await screen.findByText("SPatch.jar"));
+    await user.click(await screen.findByText("config.xml"));
+
+    // The nested entry is addressed by its full `container!/leaf` path, and the
+    // editor has to stay writable for it - it used to fall back to read-only.
+    expect(await screen.findByTestId("editor")).not.toHaveAttribute("readonly");
+
+    await act(async () => {
+      viewEditorProps.onChange?.("<patch/>", { isFlush: false });
+      await Promise.resolve();
+    });
+
+    expect(invoke).toHaveBeenCalledWith(
+      "stage_view_write",
+      expect.objectContaining({
+        entryPath: "Lib/SPatch.jar!/config.xml",
+        content: "<patch/>",
+      }),
+    );
   });
 
   it("does not stage a View write when Monaco flushes the old model during a source switch", async () => {

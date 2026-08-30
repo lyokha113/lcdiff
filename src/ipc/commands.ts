@@ -134,11 +134,7 @@ export function stageWrite(side: Side, entryPath: string, content: string): Prom
   return invoke("stage_write", { side, entryPath, content });
 }
 
-export function stageViewWrite(
-  sourceId: string,
-  entryPath: string,
-  content: string,
-): Promise<void> {
+export function stageViewWrite(sourceId: string, entryPath: string, content: string): Promise<void> {
   return invoke("stage_view_write", { sourceId, entryPath, content });
 }
 

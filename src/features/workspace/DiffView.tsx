@@ -44,6 +44,10 @@ interface DiffViewProps {
   onCopyToTemp?: (sourceSide: Side) => void;
   onMergeAllToTemp?: (sourceSide: Side) => void;
   diffNavigator?: DiffNavigatorProps;
+  /** An edit the backend refused because the text on disk moved under it. */
+  staleEdit?: { entryPath: string | null; reason: string } | null;
+  onStaleReload?: () => void;
+  onStaleDismiss?: () => void;
 }
 
 interface DiffNavigatorProps {
@@ -72,6 +76,9 @@ export function DiffView({
   fileMerge, entryCopyEnabled = true, diffEditableSides, hunkMerge, onDiffEditEither, onTakeAll, onMoveHunk,
   tempSession, tempBusy = false, onCopyToTemp, onMergeAllToTemp,
   diffNavigator = emptyDiffNavigator,
+  staleEdit,
+  onStaleReload = () => {},
+  onStaleDismiss = () => {},
 }: DiffViewProps) {
   const editableSidesRef = useRef(diffEditableSides);
   const onDiffEditEitherRef = useRef(onDiffEditEither);
@@ -223,6 +230,19 @@ export function DiffView({
 
   return (
     <div className="editor-panel">
+      {staleEdit && (
+        <div className="stale-edit-bar" role="alert">
+          <span>{staleEdit.reason}</span>
+          <div className="stale-edit-actions">
+            {staleEdit.entryPath && (
+              <Button variant="outline" size="sm" onClick={onStaleReload}>Reload from disk</Button>
+            )}
+            <Button variant="ghost" size="sm" onClick={onStaleDismiss}>
+              {staleEdit.entryPath ? "Keep editing" : "Dismiss"}
+            </Button>
+          </div>
+        </div>
+      )}
       {mode === "compare" && (
         <div className="merge-actions">
           <div className="pane-actions pane-actions-left" role="group" aria-label="Actions into left pane">

@@ -1,14 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use lcdiff_core::{Archive, DecompileEngine, EntryKind, edit};
-use sha2::{Digest, Sha256};
 use tauri::State;
 
 use crate::{
     EntryPreview, Side,
     archive_access::{resolve_side_entry, resolve_view_entry},
+    sha256_hex,
     sidecar_process::SidecarClient,
-    state::{SharedState, TextFileContent, side_snapshot},
+    state::{SharedState, SideSnapshot, TextFileContent, ViewSourceSnapshot, side_snapshot},
 };
 
 pub(crate) async fn read_text_file_from_path(path: String) -> Result<TextFileContent, String> {
@@ -50,17 +50,19 @@ pub(crate) async fn read_entry(
     state: State<'_, SharedState>,
 ) -> Result<EntryPreview, String> {
     let (source, engine, sidecar) = {
-        let state = state
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
         let engine = state.engine;
         let sidecar = Arc::clone(&state.sidecar);
+        // View may have saved this file while Compare held it open; reading through
+        // the old handle would show text that is no longer there.
+        state.refresh_side_if_rewritten(side)?;
         let source = side_snapshot(&state, side).ok_or("archive is not loaded")?;
         (source, engine, sidecar)
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let (archive, leaf) = resolve_side_entry(&source, &entry_path)?;
-        read_entry_preview(&archive, engine, &sidecar, leaf)
+        side_entry_preview(&source, entry_path, engine, &sidecar)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -73,7 +75,7 @@ pub(crate) async fn read_view_entry(
     state: State<'_, SharedState>,
 ) -> Result<EntryPreview, String> {
     let (source, engine, sidecar) = {
-        let state = state
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
         let engine = state.engine;
@@ -82,11 +84,46 @@ pub(crate) async fn read_view_entry(
         (source, engine, sidecar)
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let (archive, leaf) = resolve_view_entry(&source, &entry_path)?;
-        read_entry_preview(&archive, engine, &sidecar, leaf)
+        view_entry_preview(&source, entry_path, engine, &sidecar)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn side_entry_preview(
+    source: &SideSnapshot,
+    entry_path: String,
+    engine: DecompileEngine,
+    sidecar: &Mutex<SidecarClient>,
+) -> Result<EntryPreview, String> {
+    let (archive, leaf) = resolve_side_entry(source, &entry_path)?;
+    Ok(addressed(
+        read_entry_preview(&archive, engine, sidecar, leaf)?,
+        entry_path,
+    ))
+}
+
+pub(crate) fn view_entry_preview(
+    source: &ViewSourceSnapshot,
+    entry_path: String,
+    engine: DecompileEngine,
+    sidecar: &Mutex<SidecarClient>,
+) -> Result<EntryPreview, String> {
+    let (archive, leaf) = resolve_view_entry(source, &entry_path)?;
+    Ok(addressed(
+        read_entry_preview(&archive, engine, sidecar, leaf)?,
+        entry_path,
+    ))
+}
+
+/// Report the preview under the path the caller addressed. A nested entry lives
+/// in an inner archive, so `read_entry_preview` names it by its leaf
+/// (`docs/file.txt`), while the tree, the editor and the staging guards all key
+/// on the full `lib/inner.jar!/docs/file.txt`. Without this the guards dropped
+/// the edit silently and nothing ever reached the staged list.
+fn addressed(mut preview: EntryPreview, entry_path: String) -> EntryPreview {
+    preview.path = entry_path;
+    preview
 }
 
 pub(crate) fn read_entry_preview(
@@ -199,7 +236,7 @@ pub(crate) async fn disassemble_view_entry(
     state: State<'_, SharedState>,
 ) -> Result<String, String> {
     let (source, sidecar) = {
-        let state = state
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
         let sidecar = Arc::clone(&state.sidecar);
@@ -247,10 +284,6 @@ fn hex_preview(bytes: &[u8]) -> String {
             )
         })
         .collect()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 pub(crate) fn language_for_path(path: &str) -> &'static str {

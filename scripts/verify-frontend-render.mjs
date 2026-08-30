@@ -705,6 +705,13 @@ try {
         left: { path: "left-only.txt", kind: "text" },
       },
       {
+        // An expandable archive is a folder row, and it has to carry the same
+        // status colour as the loose files beside it.
+        path: "ttl.jar",
+        status: "onlyLeft",
+        left: { path: "ttl.jar", kind: "archive" },
+      },
+      {
         path: "right-only.txt",
         status: "onlyRight",
         right: { path: "right-only.txt", kind: "text" },
@@ -1108,6 +1115,37 @@ try {
     }
     if (chip.background === "rgb(58, 47, 26)" || chip.background === "rgb(31, 51, 32)" || chip.background === "rgb(51, 35, 31)") {
       throw new Error(`populated light ${label} chip still uses dark status background: ${JSON.stringify(chip)}`);
+    }
+  }
+
+  // Compare must keep its diff status colouring: scoping the rules to
+  // `.tree-two-pane` may not silently drop it along with the View leak.
+  const compareStatusColour = await mockedPage.evaluate(() => {
+    const rgb = (hex) => {
+      const [r, g, b] = hex.replace("#", "").match(/.{2}/g).map((pair) => parseInt(pair, 16));
+      return `rgb(${r}, ${g}, ${b})`;
+    };
+    const token = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    const nameColour = (selector) => {
+      const row = document.querySelector(selector);
+      const name = row?.querySelector(".tree-name");
+      return name ? getComputedStyle(name).color : null;
+    };
+    return {
+      different: [nameColour(".tree-file.different"), rgb(token("--status-diff-text"))],
+      onlyLeft: [nameColour(".tree-file.onlyLeft"), rgb(token("--status-left-text"))],
+      onlyRight: [nameColour(".tree-file.onlyRight"), rgb(token("--status-right-text"))],
+      archiveOnlyLeft: [nameColour(".tree-folder.onlyLeft"), rgb(token("--status-left-text"))],
+    };
+  });
+  for (const [status, [actual, expected]] of Object.entries(compareStatusColour)) {
+    if (!actual) {
+      throw new Error(`compare tree has no ${status} row to colour-check`);
+    }
+    if (actual !== expected) {
+      throw new Error(
+        `compare mode lost the ${status} tree colour: got ${actual}, expected ${expected}`,
+      );
     }
   }
 

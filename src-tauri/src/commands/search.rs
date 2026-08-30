@@ -37,7 +37,7 @@ pub(crate) async fn search_view_source(
     state: State<'_, SharedState>,
 ) -> Result<Vec<SearchHit>, String> {
     let archive = {
-        let state = state
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
         state.view_source_snapshot(&source_id)?.archive
@@ -199,7 +199,7 @@ pub(crate) async fn deep_search_view_source(
 ) -> Result<Vec<SearchHit>, String> {
     let query = normalize_search_query(&query)?;
     let (archive, engine, sidecar, generation, generation_id) = {
-        let state = state
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
         let archive = state.view_source_snapshot(&source_id)?.archive;

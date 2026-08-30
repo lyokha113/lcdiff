@@ -1031,6 +1031,21 @@ h1 {
 }
 
 .path-error { color: var(--danger); overflow-wrap: anywhere; word-break: break-word; }
+
+/* The editor's own "the disk moved under you" bar: one row, actions on the right. */
+.stale-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.35rem 0.75rem;
+  border-bottom: 1px solid color-mix(in oklab, var(--primary) 35%, var(--line-soft));
+  background: color-mix(in oklab, var(--primary) 12%, transparent);
+  color: var(--text-1);
+  font-size: 0.72rem;
+}
+.stale-edit-bar > span { min-width: 0; overflow-wrap: anywhere; }
+.stale-edit-actions { display: inline-flex; flex: 0 0 auto; gap: 0.35rem; }
 .search-input { font-family: var(--font-mono); font-size: 0.82rem; }
 
 .platform-hint {
@@ -1262,17 +1277,19 @@ h1 {
   text-align: center;
 }
 /* Diff status colouring only means anything with two panes: in View every entry
-   is onlyLeft, so the tree would otherwise go all green. */
-.tree-two-pane .tree-file.different    .tree-name { color: var(--status-diff-text); }
-.tree-two-pane .tree-file.different    .status-chip { background: var(--status-diff-bg); color: var(--status-diff-text); }
-.tree-two-pane .tree-file.differentMetadataOnly .tree-name { color: var(--status-meta-text); }
-.tree-two-pane .tree-file.differentMetadataOnly .status-chip { background: var(--status-meta-bg); color: var(--status-meta-text); }
-.tree-two-pane .tree-file.onlyLeft     .tree-name { color: var(--status-left-text); }
-.tree-two-pane .tree-file.onlyLeft     .status-chip { background: var(--status-left-bg); color: var(--status-left-text); }
-.tree-two-pane .tree-file.onlyRight    .tree-name { color: var(--status-right-text); }
-.tree-two-pane .tree-file.onlyRight    .status-chip { background: var(--status-right-bg); color: var(--status-right-text); }
-.tree-two-pane .tree-file.identical    .tree-name { color: var(--text-2, #889); }
-.tree-two-pane .tree-file.identical    .status-chip { background: transparent; color: var(--st-same, #567); }
+   is onlyLeft, so the tree would otherwise go all green. It targets .tree-row so
+   an expandable archive (a .jar, rendered as a folder row) is coloured like the
+   loose files next to it. */
+.tree-two-pane .tree-row.different    .tree-name { color: var(--status-diff-text); }
+.tree-two-pane .tree-row.different    .status-chip { background: var(--status-diff-bg); color: var(--status-diff-text); }
+.tree-two-pane .tree-row.differentMetadataOnly .tree-name { color: var(--status-meta-text); }
+.tree-two-pane .tree-row.differentMetadataOnly .status-chip { background: var(--status-meta-bg); color: var(--status-meta-text); }
+.tree-two-pane .tree-row.onlyLeft     .tree-name { color: var(--status-left-text); }
+.tree-two-pane .tree-row.onlyLeft     .status-chip { background: var(--status-left-bg); color: var(--status-left-text); }
+.tree-two-pane .tree-row.onlyRight    .tree-name { color: var(--status-right-text); }
+.tree-two-pane .tree-row.onlyRight    .status-chip { background: var(--status-right-bg); color: var(--status-right-text); }
+.tree-two-pane .tree-row.identical    .tree-name { color: var(--text-2, #889); }
+.tree-two-pane .tree-row.identical    .status-chip { background: transparent; color: var(--st-same, #567); }
 .search-line-highlight { background: rgba(217, 176, 102, 0.24); }
 
 /* status & pending badges inside tree rows */

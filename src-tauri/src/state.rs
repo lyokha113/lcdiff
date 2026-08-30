@@ -731,10 +731,53 @@ impl AppState {
             .collect()
     }
 
+    /// Another workspace, or Finder, may have rewritten the file this View source
+    /// indexed. Re-open it so every read - and the next commit - works on the bytes
+    /// that are actually on disk. Staged edits survive this: the plan holds fully
+    /// materialised bytes, so refusing only deadlocks the source.
+    fn refresh_view_source_if_rewritten(&mut self, source_id: &str) -> Result<(), String> {
+        let source = self
+            .view_sources
+            .get_mut(source_id)
+            .ok_or_else(|| format!("view source is not loaded: {source_id}"))?;
+        if !source
+            .archive
+            .changed_on_disk()
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(());
+        }
+        let path = source.archive.path().to_path_buf();
+        source.archive =
+            Archive::open(path.to_string_lossy()).map_err(|error| error.to_string())?;
+        source.nested = fresh_nested_cache()?;
+        Ok(())
+    }
+
+    /// Compare keeps an `Archive` handle per side. View, another app, or Compare's
+    /// own save can rewrite that file underneath it, and every later read, stage and
+    /// commit then works on bytes that no longer exist - the commit failing outright
+    /// with "target archive changed since it was opened". Re-open in place instead.
+    pub(crate) fn refresh_side_if_rewritten(&mut self, side: Side) -> Result<(), String> {
+        let Some(current) = archive(self, side) else {
+            return Ok(());
+        };
+        if !current.changed_on_disk().map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+        let path = current.path().to_path_buf();
+        let reopened =
+            Archive::open(path.to_string_lossy()).map_err(|error| error.to_string())?;
+        *archive_mut(self, side) = Some(reopened);
+        *nested_cache_mut(self, side) = fresh_nested_cache()?;
+        Ok(())
+    }
+
     pub(crate) fn view_source_snapshot(
-        &self,
+        &mut self,
         source_id: &str,
     ) -> Result<ViewSourceSnapshot, String> {
+        self.refresh_view_source_if_rewritten(source_id)?;
         let source = self
             .view_sources
             .get(source_id)
@@ -809,9 +852,6 @@ impl AppState {
         entry_path: &str,
         content: &str,
     ) -> Result<(), String> {
-        if entry_path.contains("!/") {
-            return Err("editing entries inside nested archives is not supported".to_owned());
-        }
         let source = self
             .view_sources
             .get_mut(source_id)
@@ -819,22 +859,12 @@ impl AppState {
         if source.archive.metadata().signed {
             return Err("signed archives must be edited in Compare mode".to_owned());
         }
-        let entry = source
-            .archive
-            .entry(entry_path)
-            .ok_or("entry is not indexed")?
-            .clone();
-        let original = source
-            .archive
-            .read_entry(entry_path)
-            .map_err(|error| error.to_string())?;
-        if !edit::editable_text(&entry, &original) {
-            return Err("entry is not an editable text file".to_owned());
-        }
-        let encoding = edit::detect_encoding(&original);
+        let archive = source.archive.clone();
+        let cache = source.nested.clone();
+        let bytes = editable_bytes_for_write(&archive, &cache, entry_path, content)?;
         source
             .plan
-            .stage_write(entry_path, edit::encode_text(content, &encoding))
+            .stage_write(entry_path, bytes)
             .map_err(|error| error.to_string())
     }
 
@@ -862,6 +892,10 @@ impl AppState {
         source_id: &str,
         backup: bool,
     ) -> Result<CommitResult, String> {
+        // Commit into the file that is on disk now. Without this the plan would be
+        // applied to a handle Compare or Finder already replaced, and the commit
+        // would be refused forever with "changed since it was opened".
+        self.refresh_view_source_if_rewritten(source_id)?;
         let source = self
             .view_sources
             .get_mut(source_id)
@@ -1741,6 +1775,8 @@ impl AppState {
             return Err("source and target sides must differ".to_owned());
         }
         self.ensure_can_stage(to)?;
+        self.refresh_side_if_rewritten(from)?;
+        self.refresh_side_if_rewritten(to)?;
         let source = archive(self, from)
             .ok_or("source archive is not loaded")?
             .clone();
@@ -1757,19 +1793,10 @@ impl AppState {
         content: &str,
     ) -> Result<(), String> {
         self.ensure_can_stage(side)?;
+        self.refresh_side_if_rewritten(side)?;
         let archive = archive(self, side).ok_or("archive is not loaded")?.clone();
-        let entry = archive
-            .entry(entry_path)
-            .ok_or("entry is not indexed")?
-            .clone();
-        let original = archive
-            .read_entry(entry_path)
-            .map_err(|error| error.to_string())?;
-        if !edit::editable_text(&entry, &original) {
-            return Err("entry is not an editable text file".to_owned());
-        }
-        let encoding = edit::detect_encoding(&original);
-        let new_bytes = edit::encode_text(content, &encoding);
+        let cache = nested_cache_mut(self, side).clone();
+        let new_bytes = editable_bytes_for_write(&archive, &cache, entry_path, content)?;
         self.plan_mut(side)
             .stage_write(entry_path, new_bytes)
             .map_err(|error| error.to_string())?;
@@ -1798,6 +1825,7 @@ impl AppState {
                     .to_owned(),
             );
         }
+        self.refresh_side_if_rewritten(target_side)?;
         let target = archive(self, target_side)
             .ok_or("target archive is not loaded")?
             .clone();
@@ -5515,6 +5543,35 @@ pub(crate) fn nested_cache(state: &AppState, side: Side) -> &Arc<Mutex<NestedArc
         Side::Left => &state.left_nested,
         Side::Right => &state.right_nested,
     }
+}
+
+/// Resolve a possibly nested (`a.jar!/b.xml`) entry, verify it is editable
+/// text, and re-encode `content` in the original's encoding and line endings.
+/// Callers stage the result under the full path so `MergePlan::commit` can
+/// flatten the nested rewrite back into its container archive.
+fn editable_bytes_for_write(
+    archive: &Archive,
+    nested: &Arc<Mutex<NestedArchiveCache>>,
+    entry_path: &str,
+    content: &str,
+) -> Result<Vec<u8>, String> {
+    let mut cache = nested
+        .lock()
+        .map_err(|_| "nested archive cache lock is poisoned".to_owned())?;
+    let (container, leaf) = cache
+        .resolve(archive, entry_path)
+        .map_err(|error| error.to_string())?;
+    let entry = container.entry(&leaf).ok_or("entry is not indexed")?;
+    let original = container
+        .read_entry(&leaf)
+        .map_err(|error| error.to_string())?;
+    if !edit::editable_text(entry, &original) {
+        return Err("entry is not an editable text file".to_owned());
+    }
+    Ok(edit::encode_text(
+        content,
+        &edit::detect_encoding(&original),
+    ))
 }
 
 fn nested_cache_mut(state: &mut AppState, side: Side) -> &mut Arc<Mutex<NestedArchiveCache>> {

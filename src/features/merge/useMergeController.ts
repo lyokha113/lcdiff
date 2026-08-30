@@ -40,7 +40,7 @@ export interface MergeControllerContext {
   isTextMerge: boolean;
   openPath(side: Side, path: string, confirmed?: boolean): Promise<string | undefined>;
   loadViewPairs(sourceId: string): Promise<ComparePair[]>;
-  inspectViewEntry(pair: ComparePair, force?: boolean): Promise<void>;
+  inspectViewEntry(pair: ComparePair, force?: boolean): Promise<EntryPreview | undefined>;
 }
 
 export interface MergeControllerOptions {
@@ -62,8 +62,20 @@ export function useMergeController({
     Record<string, boolean>
   >({});
   const editStageGenerationRef = useRef(0);
+  // entryPath is null for a failure the editor cannot reload its way out of, such
+  // as a refused commit: the bar then carries the message and a dismiss only.
+  const [staleEdit, setStaleEdit] = useState<{ entryPath: string | null; reason: string } | null>(null);
   const stagedEntriesRef = useRef(stagedEntries);
   stagedEntriesRef.current = stagedEntries;
+
+  // One bar per entry: a keystroke storm must not re-render it every time.
+  const reportStaleEdit = useCallback((entryPath: string | null, reason: string) => {
+    setStaleEdit((current) => (
+      current?.entryPath === entryPath ? current : { entryPath, reason }
+    ));
+  }, []);
+
+  const dismissStaleEdit = useCallback(() => setStaleEdit(null), []);
 
   const copy = useCallback(async (
     from: Side,
@@ -125,10 +137,12 @@ export function useMergeController({
         if (context.selected) {
           await context.inspectViewEntry(context.selected, true);
         }
+        setStaleEdit(null);
         onMessage(
           `Saved ${result.copiedEntries} entries to ${result.rewrittenPath}`,
         );
       } catch (error) {
+        reportStaleEdit(null, String(error));
         onMessage(String(error));
       }
       return;
@@ -147,10 +161,12 @@ export function useMergeController({
           const path = context.archives[side]?.path;
           if (path) await context.openPath(side, path, true);
         }
+        setStaleEdit(null);
         onMessage(
           `Saved ${dirty.length} file change${dirty.length === 1 ? "" : "s"}.`,
         );
       } catch (error) {
+        reportStaleEdit(null, String(error));
         onMessage(String(error));
       }
       return;
@@ -211,6 +227,7 @@ export function useMergeController({
     await clearStagedCommand();
     setStagedTarget(undefined);
     setStagedEntries({});
+    setStaleEdit(null);
     editor.resetToLoadedPreview();
     onMessage("Cleared unsaved changes.");
   }, [editor, onMessage]);
@@ -307,6 +324,9 @@ export function useMergeController({
       context.selected?.path !== entryPath ||
       context.preview.left !== model
     ) {
+      // The editor is showing something the controller no longer agrees with.
+      // Say so once per stale model instead of swallowing every keystroke.
+      reportStaleEdit(entryPath, `Reopen ${entryPath} to edit it — the preview shown is no longer current.`);
       return;
     }
     const generation = beginStagingOperation(editStageGenerationRef);
@@ -344,9 +364,11 @@ export function useMergeController({
       setStagedTarget("left");
       await stageViewWrite(sourceId, entryPath, content);
       if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return;
+      setStaleEdit(null);
       onMessage(`Edited ${entryPath} (unsaved)`);
     } catch (error) {
       if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return;
+      onMessage(String(error));
       setStagedEntries((current) => {
         const next = { ...current };
         if (previousEntry) next[key] = previousEntry;
@@ -356,7 +378,7 @@ export function useMergeController({
       setStagedTarget((current) => current === "left" ? previousTarget : current);
       onMessage(String(error));
     }
-  }, [getContext, onMessage, stagedEntries, stagedTarget]);
+  }, [getContext, onMessage, reportStaleEdit, stagedEntries, stagedTarget]);
 
   const stageFileSide = useCallback(async (
     side: Side,
@@ -390,9 +412,11 @@ export function useMergeController({
       setStagedTarget(side);
       await stageWrite(side, entryPath, content);
       if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return;
+      setStaleEdit(null);
       onMessage(`Edited ${entryPath} on ${side} (unsaved)`);
     } catch (error) {
       if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return;
+      onMessage(String(error));
       setStagedEntries((current) => {
         const next = { ...current };
         if (previousEntry) next[key] = previousEntry;
@@ -402,7 +426,7 @@ export function useMergeController({
       setStagedTarget((current) => current === side ? previousTarget : current);
       onMessage(String(error));
     }
-  }, [getContext, onMessage, stagedEntries, stagedTarget, unstage]);
+  }, [getContext, onMessage, reportStaleEdit, stagedEntries, stagedTarget, unstage]);
 
   const takeAllTo = useCallback(async (target: Side) => {
     const context = getContext();
@@ -477,6 +501,7 @@ export function useMergeController({
       stagedEntries,
       signedSavePrompt,
       suppressSignedWarningForFile,
+      staleEdit,
     },
     setters: {
       setSignedSavePrompt,
@@ -492,6 +517,7 @@ export function useMergeController({
       projectTempStaged,
       resetStagedProjection,
       unstage,
+      dismissStaleEdit,
       stageEdit,
       stageFileSide,
       takeAllTo,

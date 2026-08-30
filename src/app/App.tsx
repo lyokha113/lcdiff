@@ -319,6 +319,7 @@ export function App() {
     activeTab,
     openTabs,
     activeViewSource,
+    activeViewEntryTab,
     expandedPaths,
   } = workspace.state;
   const {
@@ -332,6 +333,7 @@ export function App() {
     closeViewSourceTab: closeWorkspaceViewSourceTab,
     inspect,
     inspectViewEntry,
+    refreshActiveViewEntry,
     closeTab,
     focusRelativeTab,
     closeActiveTab,
@@ -354,6 +356,7 @@ export function App() {
     stagedEntries,
     signedSavePrompt,
     suppressSignedWarningForFile,
+    staleEdit,
   } = merge.state;
   const {
     setSignedSavePrompt,
@@ -369,6 +372,7 @@ export function App() {
     projectTempStaged,
     resetStagedProjection,
     unstage,
+    dismissStaleEdit,
     stageEdit,
     stageFileSide,
     takeAllTo,
@@ -1269,6 +1273,70 @@ export function App() {
     }
   }
 
+  // Compare and Free text can rewrite the file a View source points at, and View
+  // caches entry previews. Re-read after the switch settles, otherwise the mode
+  // change's own focus pass repaints the stale tab over the fresh bytes.
+  const previousModeRef = useRef(mode);
+  // Compare's selection lives in workspace state that View overwrites; keep the
+  // entry path separately so the round trip can put it back.
+  const compareSelectionRef = useRef<string | undefined>(undefined);
+  // Tracked live: saving a staged merge clears `selected`, so reading it only at
+  // switch time would forget the entry the user was working on.
+  useEffect(() => {
+    if (mode === "compare" && selected?.path) compareSelectionRef.current = selected.path;
+  }, [mode, selected]);
+  useEffect(() => {
+    const previous = previousModeRef.current;
+    previousModeRef.current = mode;
+    if (previous === "single" && mode === "single") return;
+    if (mode === "single") {
+      dismissStaleEdit();
+      refreshViewEntryAfterModeSwitch().catch((error) => setMessage(String(error)));
+      return;
+    }
+    if (previous === "single" && mode === "compare") {
+      // View owns `selected`/`preview` while it is on screen. Re-inspect the entry
+      // Compare had under its own cursor - and nothing if it had none: opening the
+      // first pair here made an empty Compare jump to an arbitrary file.
+      const path =
+        compareSelectionRef.current ??
+        (pairs.some((candidate) => candidate.path === selected?.path)
+          ? selected?.path
+          : undefined);
+      const pair = pairs.find((candidate) => candidate.path === path);
+      if (pair) void inspect(pair, true).catch((error) => setMessage(String(error)));
+    }
+  }, [mode]);
+
+  async function refreshViewEntryAfterModeSwitch() {
+    // The tab on screen in View, not `selected`: Compare overwrites that with its
+    // own pair, and the refresh has to follow the entry the user will come back to.
+    const entryPath = activeViewEntryTab?.preview.path;
+    // The tree first: it is what shows stale sizes and dates after Compare rewrote
+    // the file, and re-reading it re-opens the source on the backend.
+    if (activeViewSource) await loadViewPairs(activeViewSource.id);
+    // Mode switches reload, they do not refuse. An edit that was still staged is
+    // dropped here: keeping it is what made View show text nobody could save.
+    const discarded = entryPath && stagedEntries[entryPath]?.kind === "edit";
+    if (discarded) await unstage(entryPath);
+    const reloaded = await refreshActiveViewEntry();
+    if (!reloaded) return;
+    if (discarded) {
+      setMessage(`Reloaded ${reloaded.path} from disk - the unsaved edit was discarded.`);
+    } else if (reloaded.changed) {
+      setMessage(`Reloaded ${reloaded.path} from disk - it changed while you were in another mode.`);
+    }
+  }
+
+  function reloadStaleEntry() {
+    const entryPath = staleEdit?.entryPath;
+    if (!entryPath) return;
+    dismissStaleEdit();
+    // Nothing was staged - the backend refused the edit - so this only has to put
+    // the current bytes under the cursor.
+    refreshActiveViewEntry().catch((error) => setMessage(String(error)));
+  }
+
   const guardTempTargetMutation = useCallback((target: Side) => {
     const state = tempStateRef.current;
     if (state.retryOperation) {
@@ -1855,7 +1923,6 @@ export function App() {
     !!preview.left &&
     preview.left.editable !== false &&
     activeViewSource?.signed !== true &&
-    !preview.left.path.includes("!/") &&
     isEditableTextPreview(preview.left);
 
   mergeContextRef.current = {
@@ -2137,6 +2204,9 @@ export function App() {
       }}
       onMergeAllToTemp={previewMergeAllToTemp}
       diffNavigator={diffNavigator}
+      staleEdit={staleEdit}
+      onStaleReload={reloadStaleEntry}
+      onStaleDismiss={dismissStaleEdit}
     />
   );
 

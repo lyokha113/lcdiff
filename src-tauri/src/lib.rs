@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use lcdiff_core::EntryKind;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::Manager;
 
 mod archive_access;
@@ -32,7 +33,7 @@ use commands::{
 use commands::{
     class_source_path, compute_nested_diff_from_archives, deep_search_hit, is_prefetch_sibling,
     language_for_path, one_sided_diff, platform_hints_from, read_entry_preview,
-    read_text_file_from_path, search_archive,
+    read_text_file_from_path, search_archive, side_entry_preview, view_entry_preview,
 };
 use menu::{
     handle_menu_event, handle_run_event, install_app_menu, open_paths_from_args, path_strings,
@@ -43,6 +44,11 @@ use sidecar_process::SidecarClient;
 use state::AppState;
 #[cfg(test)]
 use state::{ViewSourceSummary, side_snapshot};
+
+/// Hex SHA-256 of entry bytes, for the preview detail pane.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -270,7 +276,8 @@ mod tests {
         class_source_path, compute_nested_diff_from_archives, deep_search_hit, is_prefetch_sibling,
         language_for_path, one_sided_diff, platform_hints_from, read_entry_preview,
         read_text_file_from_path, resolve_optional_side_nested_archive, resolve_view_entry,
-        resolve_view_nested_archive, search_archive, side_snapshot, validate_path,
+        resolve_view_nested_archive, search_archive, side_entry_preview, side_snapshot,
+        validate_path, view_entry_preview,
     };
     use lcdiff_core::{Archive, ArchiveSourceKind, DecompileEngine, EntryKind};
     #[cfg(not(target_os = "macos"))]
@@ -650,6 +657,100 @@ mod tests {
         assert!(!Arc::ptr_eq(&nested_cache, &state.left_nested));
     }
 
+    /// End to end on a real folder, replaying the flow that kept breaking:
+    /// Compare saves, View saves the same folder, Compare saves again. Every step
+    /// goes through the production open paths, so a stale `Archive` handle anywhere
+    /// in the chain fails the test the way it failed the user.
+    #[test]
+    fn compare_and_view_take_turns_saving_the_same_folder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("260827");
+        std::fs::create_dir_all(&root).expect("create folder");
+        std::fs::write(root.join("a.txt"), b"one").expect("write a");
+        std::fs::write(root.join("b.txt"), b"one").expect("write b");
+        write_zip(&root.join("lib.jar"), &[("x.txt", b"one")]);
+        let path = root.to_string_lossy().into_owned();
+
+        let mut state = AppState::new(None);
+        load_archive_through_production(&mut state, &path, Side::Left).expect("open left");
+        load_archive_through_production(&mut state, &path, Side::Right).expect("open right");
+
+        state
+            .stage_write(Side::Left, "a.txt", "from compare")
+            .expect("stage in compare");
+        state
+            .commit_merge(Side::Left, false, false)
+            .expect("save from compare");
+
+        let source =
+            open_view_source_through_production(&mut state, root.to_string_lossy().into_owned())
+                .expect("open view source");
+        state
+            .stage_view_write(&source.id, "b.txt", "from view")
+            .expect("stage in view");
+        state
+            .commit_view(&source.id, false)
+            .expect("save from view");
+
+        state
+            .stage_write(Side::Left, "a.txt", "compare again")
+            .expect("stage in compare again");
+        state
+            .commit_merge(Side::Left, false, false)
+            .expect("save from compare again");
+
+        // The same turn-taking on an entry nested inside an archive in that folder,
+        // which is the shape the real targets have.
+        state
+            .stage_view_write(&source.id, "lib.jar!/x.txt", "nested from view")
+            .expect("stage nested in view");
+        state
+            .commit_view(&source.id, false)
+            .expect("save nested from view");
+        state
+            .stage_write(Side::Left, "lib.jar!/x.txt", "nested from compare")
+            .expect("stage nested in compare");
+        state
+            .commit_merge(Side::Left, false, false)
+            .expect("save nested from compare");
+
+        let after = Archive::open(root.to_string_lossy()).expect("reopen");
+        assert_eq!(after.read_entry("a.txt").expect("read a"), b"compare again");
+        assert_eq!(after.read_entry("b.txt").expect("read b"), b"from view");
+        let inner =
+            Archive::open(root.join("lib.jar").to_string_lossy()).expect("open inner");
+        assert_eq!(inner.read_entry("x.txt").expect("read x"), b"nested from compare");
+    }
+
+    #[test]
+    fn compare_commits_after_another_workspace_rewrote_the_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive_path = dir.path().join("left.jar");
+        write_zip(&archive_path, &[("entry.txt", b"before")]);
+
+        let mut state = AppState::new(None);
+        state
+            .install_archive(
+                Archive::open(archive_path.to_string_lossy()).expect("open archive"),
+                Side::Left,
+            )
+            .expect("install archive");
+        state
+            .stage_write(Side::Left, "entry.txt", "after")
+            .expect("stage write");
+
+        // View mode, or anything outside the app, rewrites the same file between
+        // staging and saving. The staged bytes are complete, so Compare must still
+        // be able to save instead of dead-ending on a handle it no longer owns.
+        write_zip(&archive_path, &[("entry.txt", b"written elsewhere")]);
+
+        state
+            .commit_merge(Side::Left, false, false)
+            .expect("commit after an external rewrite");
+        let after = Archive::open(archive_path.to_string_lossy()).expect("reopen");
+        assert_eq!(after.read_entry("entry.txt").expect("entry"), b"after");
+    }
+
     #[test]
     fn app_state_resets_view_nested_cache_on_replacement_and_commit() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -685,6 +786,210 @@ mod tests {
             .expect("committed snapshot")
             .nested;
         assert!(!Arc::ptr_eq(&replacement_cache, &committed_cache));
+    }
+
+    #[test]
+    fn app_state_edits_an_entry_inside_a_nested_archive_in_view_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let inner_path = dir.path().join("inner.jar");
+        write_zip(&inner_path, &[("docs/file.txt", b"before")]);
+        let inner = std::fs::read(&inner_path).expect("inner jar bytes");
+        let outer_path = dir.path().join("outer.jar");
+        write_zip(&outer_path, &[("lib/inner.jar", inner.as_slice())]);
+
+        let mut state = AppState::new(None);
+        let source =
+            open_view_source_through_production(&mut state, outer_path.display().to_string())
+                .expect("open view source");
+
+        state
+            .stage_view_write(&source.id, "lib/inner.jar!/docs/file.txt", "after")
+            .expect("stage nested view write");
+        state
+            .commit_view(&source.id, false)
+            .expect("commit view source");
+
+        let rewritten = Archive::open(outer_path.to_string_lossy()).expect("reopen outer jar");
+        let inner_after = rewritten
+            .read_entry("lib/inner.jar")
+            .expect("inner jar entry");
+        assert_eq!(
+            lcdiff_core::read_zip_entry_from_bytes(&inner_after, "docs/file.txt")
+                .expect("nested entry"),
+            b"after"
+        );
+    }
+
+    #[test]
+    fn app_state_edits_an_entry_inside_a_nested_archive_in_compare_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let inner_path = dir.path().join("inner.jar");
+        write_zip(&inner_path, &[("docs/file.txt", b"before")]);
+        let inner = std::fs::read(&inner_path).expect("inner jar bytes");
+        let outer_path = dir.path().join("outer.jar");
+        write_zip(&outer_path, &[("lib/inner.jar", inner.as_slice())]);
+
+        let mut state = AppState::default();
+        load_archive_through_production(&mut state, outer_path.to_str().unwrap(), Side::Left)
+            .expect("load left");
+
+        state
+            .stage_write(Side::Left, "lib/inner.jar!/docs/file.txt", "after")
+            .expect("stage nested compare write");
+        state
+            .commit_merge(Side::Left, false, false)
+            .expect("commit compare source");
+
+        let rewritten = Archive::open(outer_path.to_string_lossy()).expect("reopen outer jar");
+        let inner_after = rewritten
+            .read_entry("lib/inner.jar")
+            .expect("inner jar entry");
+        assert_eq!(
+            lcdiff_core::read_zip_entry_from_bytes(&inner_after, "docs/file.txt")
+                .expect("nested entry"),
+            b"after"
+        );
+    }
+
+    #[test]
+    fn app_state_saves_a_nested_edit_back_into_a_folder_source() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("release");
+        std::fs::create_dir_all(root.join("Lib")).expect("Lib dir");
+        let jar_path = root.join("Lib/SPatch.jar");
+        write_zip(&jar_path, &[("config.xml", b"<old/>")]);
+
+        let mut state = AppState::new(None);
+        let source = open_view_source_through_production(&mut state, root.display().to_string())
+            .expect("open folder view source");
+
+        state
+            .stage_view_write(&source.id, "Lib/SPatch.jar!/config.xml", "<new/>")
+            .expect("stage nested write in folder source");
+        state
+            .commit_view(&source.id, false)
+            .expect("commit folder view source");
+
+        let jar_after = std::fs::read(&jar_path).expect("rewritten jar on disk");
+        assert_eq!(
+            lcdiff_core::read_zip_entry_from_bytes(&jar_after, "config.xml").expect("nested entry"),
+            b"<new/>"
+        );
+    }
+
+    #[test]
+    fn view_saves_after_another_workspace_wrote_the_file_behind_its_back() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let jar = dir.path().join("SPatch.jar");
+        write_zip(&jar, &[("SPatch.xml", b"<old/>")]);
+
+        let mut state = AppState::new(None);
+        let source = open_view_source_through_production(&mut state, jar.display().to_string())
+            .expect("open view source");
+        let sidecar = std::sync::Mutex::new(SidecarClient::default());
+        let read = |state: &mut AppState| {
+            let snapshot = state
+                .view_source_snapshot(&source.id)
+                .expect("view snapshot");
+            view_entry_preview(
+                &snapshot,
+                "SPatch.xml".to_owned(),
+                DecompileEngine::Cfr,
+                &sidecar,
+            )
+            .expect("preview")
+            .content
+        };
+        assert_eq!(read(&mut state), "<old/>");
+
+        // Compare mode saving the same file leaves the View source holding an
+        // outdated fingerprint. Without a re-open its next save is refused.
+        write_zip(&jar, &[("SPatch.xml", b"<written-by-compare/>")]);
+        assert_eq!(read(&mut state), "<written-by-compare/>");
+
+        state
+            .stage_view_write(&source.id, "SPatch.xml", "<mine/>")
+            .expect("stage after the rewrite");
+        state
+            .commit_view(&source.id, false)
+            .expect("view save after another workspace wrote the file");
+
+        assert_eq!(
+            lcdiff_core::read_zip_entry_from_bytes(
+                &std::fs::read(&jar).expect("rewritten jar"),
+                "SPatch.xml",
+            )
+            .expect("entry"),
+            b"<mine/>"
+        );
+    }
+
+    #[test]
+    fn view_saves_after_another_workspace_rewrote_the_file_behind_a_staged_edit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let jar = dir.path().join("SPatch.jar");
+        write_zip(&jar, &[("SPatch.xml", b"<old/>"), ("other.txt", b"keep")]);
+
+        let mut state = AppState::new(None);
+        let source = open_view_source_through_production(&mut state, jar.display().to_string())
+            .expect("open view source");
+        state
+            .stage_view_write(&source.id, "SPatch.xml", "<mine/>")
+            .expect("stage the edit");
+
+        // Compare mode (or Finder) rewrites the file while the View edit is staged.
+        // The staged bytes are already materialised in the plan, so the save has to
+        // land on top of the newer file instead of deadlocking on a stale handle.
+        write_zip(
+            &jar,
+            &[
+                ("SPatch.xml", b"<written-by-compare/>"),
+                ("other.txt", b"newer"),
+            ],
+        );
+        state
+            .commit_view(&source.id, false)
+            .expect("save after an external rewrite");
+
+        let after = Archive::open(jar.to_string_lossy()).expect("reopen");
+        assert_eq!(after.read_entry("SPatch.xml").expect("entry"), b"<mine/>");
+        assert_eq!(after.read_entry("other.txt").expect("entry"), b"newer");
+    }
+
+    #[test]
+    fn view_reads_keep_working_over_unsaved_view_edits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let jar = dir.path().join("SPatch.jar");
+        write_zip(&jar, &[("SPatch.xml", b"<old/>")]);
+
+        let mut state = AppState::new(None);
+        let source = open_view_source_through_production(&mut state, jar.display().to_string())
+            .expect("open view source");
+        state
+            .stage_view_write(&source.id, "SPatch.xml", "<mine/>")
+            .expect("stage view edit");
+        write_zip(&jar, &[("SPatch.xml", b"<theirs/>")]);
+
+        // Refusing the re-open here deadlocked the source: every read failed and
+        // the commit below was rejected as "changed since it was opened".
+        let sidecar = std::sync::Mutex::new(SidecarClient::default());
+        let snapshot = state
+            .view_source_snapshot(&source.id)
+            .expect("a staged edit must not block reads");
+        let preview = view_entry_preview(
+            &snapshot,
+            "SPatch.xml".to_owned(),
+            DecompileEngine::Cfr,
+            &sidecar,
+        )
+        .expect("preview");
+        assert_eq!(preview.content, "<theirs/>");
+
+        state
+            .commit_view(&source.id, false)
+            .expect("the staged edit still saves");
+        let after = Archive::open(jar.to_string_lossy()).expect("reopen");
+        assert_eq!(after.read_entry("SPatch.xml").expect("entry"), b"<mine/>");
     }
 
     #[test]
@@ -845,17 +1150,44 @@ mod tests {
             .view_source_snapshot(&source.id)
             .expect("nested source snapshot");
 
-        let (archive, leaf) = resolve_view_entry(&snapshot, "lib/inner.jar!/docs/file.txt")
-            .expect("resolve view entry");
-        let preview = read_entry_preview(
-            &archive,
+        let preview = view_entry_preview(
+            &snapshot,
+            "lib/inner.jar!/docs/file.txt".to_owned(),
             DecompileEngine::Cfr,
             &std::sync::Mutex::new(SidecarClient::default()),
-            leaf,
         )
         .expect("read nested preview");
 
-        assert_eq!(preview.path, "docs/file.txt");
+        // The tree, the editor and the staging guards all address a nested entry
+        // by its full path, so the preview has to report that path back.
+        assert_eq!(preview.path, "lib/inner.jar!/docs/file.txt");
+        assert_eq!(preview.content, "nested-content");
+        assert!(preview.editable);
+    }
+
+    #[test]
+    fn compare_nested_entry_preview_keeps_the_addressed_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let inner_path = dir.path().join("inner.jar");
+        write_zip(&inner_path, &[("docs/file.txt", b"nested-content")]);
+        let inner = std::fs::read(&inner_path).expect("inner jar bytes");
+        let outer_path = dir.path().join("outer.jar");
+        write_zip(&outer_path, &[("lib/inner.jar", inner.as_slice())]);
+
+        let mut state = AppState::default();
+        load_archive_through_production(&mut state, outer_path.to_str().unwrap(), Side::Left)
+            .expect("load left");
+        let snapshot = side_snapshot(&state, Side::Left).expect("left snapshot");
+
+        let preview = side_entry_preview(
+            &snapshot,
+            "lib/inner.jar!/docs/file.txt".to_owned(),
+            DecompileEngine::Cfr,
+            &std::sync::Mutex::new(SidecarClient::default()),
+        )
+        .expect("read nested compare preview");
+
+        assert_eq!(preview.path, "lib/inner.jar!/docs/file.txt");
         assert_eq!(preview.content, "nested-content");
         assert!(preview.editable);
     }
@@ -4931,8 +5263,14 @@ mod tests {
 
         assert_eq!(result.copied_entries, 3);
         assert_eq!(std::fs::read(right.join("buildinfo.txt")).unwrap(), b"new");
-        assert_eq!(std::fs::read(right.join("Lib").join("SPatch.jar")).unwrap(), b"new-jar");
-        assert_eq!(std::fs::read(right.join("Lib").join("only-left.txt")).unwrap(), b"only");
+        assert_eq!(
+            std::fs::read(right.join("Lib").join("SPatch.jar")).unwrap(),
+            b"new-jar"
+        );
+        assert_eq!(
+            std::fs::read(right.join("Lib").join("only-left.txt")).unwrap(),
+            b"only"
+        );
     }
 
     #[test]
