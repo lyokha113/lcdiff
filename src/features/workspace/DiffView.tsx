@@ -44,6 +44,7 @@ interface DiffViewProps {
   onCopyToTemp?: (sourceSide: Side) => void;
   onMergeAllToTemp?: (sourceSide: Side) => void;
   diffNavigator?: DiffNavigatorProps;
+  fileNavigator?: DiffNavigatorProps;
   /** An edit the backend refused because the text on disk moved under it. */
   staleEdit?: { entryPath: string | null; reason: string } | null;
   onStaleReload?: () => void;
@@ -76,6 +77,7 @@ export function DiffView({
   fileMerge, entryCopyEnabled = true, diffEditableSides, hunkMerge, onDiffEditEither, onTakeAll, onMoveHunk,
   tempSession, tempBusy = false, onCopyToTemp, onMergeAllToTemp,
   diffNavigator = emptyDiffNavigator,
+  fileNavigator,
   staleEdit,
   onStaleReload = () => {},
   onStaleDismiss = () => {},
@@ -85,7 +87,7 @@ export function DiffView({
   editableSidesRef.current = diffEditableSides;
   onDiffEditEitherRef.current = onDiffEditEither;
 
-  const monacoTheme = effectiveColorPattern === "light" ? "light" : "vs-dark";
+  const monacoTheme = effectiveColorPattern === "light" ? "lcdiff-light" : "lcdiff-dark";
   const editorFontFamily = editorFontFamilyForCss(preferences.editor.fontFamily);
   const editorOptions: editor.IEditorConstructionOptions = {
     fontFamily: editorFontFamily,
@@ -254,6 +256,13 @@ export function DiffView({
             {renderTempMergeActions()}
             {renderContentLineFilter()}
             {renderDiffNavigator()}
+            {fileNavigator && (
+              <div className="diff-navigator" role="group" aria-label="File navigation">
+                <Button variant="outline" size="sm" aria-label="Previous file" disabled={!fileNavigator.canGoPrevious} onClick={fileNavigator.onPrevious}>‹</Button>
+                <span className="diff-navigator__count" aria-label="Current file">File {fileNavigator.current}/{fileNavigator.total}</span>
+                <Button variant="outline" size="sm" aria-label="Next file" disabled={!fileNavigator.canGoNext} onClick={fileNavigator.onNext}>›</Button>
+              </div>
+            )}
           </div>
           <div className="pane-actions pane-actions-right" role="group" aria-label="Actions into right pane">
             {hunkMerge && renderMoveHunkButton("right")}

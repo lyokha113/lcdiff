@@ -8,11 +8,11 @@ import {
   type PairStatus,
   type SearchResult,
   type Side,
-  type TreeFilter,
+  type StatusFilter,
   type ViewSource,
   type ViewWorkspaceState,
 } from "@/lib/types";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   cancelDeepSearch as cancelDeepSearchCommand,
   closeViewSource as closeViewSourceCommand,
@@ -97,7 +97,12 @@ import { MergeConflictDialog } from "@/features/merge/MergeConflictDialog";
 import { WorkspaceTabs } from "@/features/workspace/WorkspaceTabs";
 import { ViewSourceTabs } from "@/features/sources/ViewSourceTabs";
 import { FileTree } from "@/features/sources/FileTree";
-import { isDirectoryPair, pairPassesTreeFilter } from "@/lib/tree";
+import { TreeToolbar } from "@/features/sources/TreeToolbar";
+import { DEFAULT_TREE_WIDTH, PaneResizer } from "@/features/workspace/PaneResizer";
+import { CommandPalette } from "@/features/shell/CommandPalette";
+import { Frame } from "@/components/ui/frame";
+import { ALL_STATUSES } from "@/lib/status";
+import { ancestorPaths, buildNestedTrees, buildTree, isDirectoryPair, orderedFiles } from "@/lib/tree";
 import { SplashScreen } from "@/features/shell/SplashScreen";
 import { StatusBar, type StatusBarUpdatePrompt } from "@/features/shell/StatusBar";
 import {
@@ -224,7 +229,12 @@ export function App() {
   const [nestedPairs, setNestedPairs] = useState<Record<string, ComparePair[]>>({});
   const [viewWorkspace, setViewWorkspace] = useState<ViewWorkspaceState>({ sources: [] });
   const [message, setMessage] = useState("Open a JAR, ZIP, or folder on each side.");
-  const [treeFilter, setTreeFilter] = useState<TreeFilter>("diff");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(
+    () => new Set(ALL_STATUSES.filter((status) => status !== "identical")),
+  );
+  const [nameFilters, setNameFilters] = useState({ single: "", compare: "" });
+  const [treeWidth, setTreeWidth] = useState(DEFAULT_TREE_WIDTH);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [treeExpandAllVersion, setTreeExpandAllVersion] = useState(0);
   const [treeCollapseAllVersion, setTreeCollapseAllVersion] = useState(0);
   const [preferences, setPreferences] = useState(loadUiPreferences);
@@ -243,6 +253,7 @@ export function App() {
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [selectedSearchResult, setSelectedSearchResult] = useState<SearchResult>();
   const [mode, setMode] = useState<Mode>("compare");
+  const nameFilter = mode === "text" ? "" : nameFilters[mode].trim().toLowerCase();
   const [view, setView] = useState<"splash" | "workspace">("splash");
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
   const [searching, setSearching] = useState(false);
@@ -614,10 +625,28 @@ export function App() {
       displayedPairs.filter(
         (pair) =>
           !isDirectoryPair(pair) &&
-          (mode !== "compare" || pairPassesTreeFilter(pair, treeFilter)) &&
+          (mode !== "compare" || statusFilter.has(pair.status)) &&
+          pair.path.toLowerCase().includes(nameFilter) &&
           (!searchPaths || searchPaths.has(pair.path)),
       ),
-    [displayedPairs, mode, searchPaths, treeFilter],
+    [displayedPairs, mode, nameFilter, searchPaths, statusFilter],
+  );
+  const statusCounts = useMemo(() => {
+    const counts: Record<PairStatus, number> = { different: 0, differentMetadataOnly: 0, onlyLeft: 0, onlyRight: 0, identical: 0 };
+    for (const pair of displayedPairs) if (!isDirectoryPair(pair)) counts[pair.status] += 1;
+    return counts;
+  }, [displayedPairs]);
+  const treeNestedPairs = mode === "compare" ? nestedPairs : activeViewSource?.nestedPairs;
+  const navigableFiles = useMemo(
+    () => mode === "text" ? [] : orderedFiles(
+      buildTree(visiblePairs),
+      buildNestedTrees(treeNestedPairs ?? {}, mode === "compare" ? statusFilter : undefined),
+    ),
+    [mode, statusFilter, treeNestedPairs, visiblePairs],
+  );
+  const fileIndex = useMemo(
+    () => navigableFiles.findIndex((pair) => pair.path === selected?.path),
+    [navigableFiles, selected?.path],
   );
 
   function isCurrentViewRequest(generation: number, sourceId?: string) {
@@ -1871,7 +1900,7 @@ export function App() {
   function inspectSearchResult(result: SearchResult) {
     const pair = displayedPairs.find((candidate) => candidate.path === result.path);
     if (!pair) return;
-    if (!pairPassesTreeFilter(pair, treeFilter)) setTreeFilter("all");
+    setStatusFilter((current) => current.has(pair.status) ? current : new Set(current).add(pair.status));
     setSelectedSearchResult(result);
     setSearchOpen(false);
     void inspect(pair);
@@ -1982,9 +2011,22 @@ export function App() {
     stagedCount: Object.keys(stagedEntries).length,
     loadedSourceCount,
     hunkMerge: activeTab !== "files" && hunkMerge && !tempOwnedTargetSide,
+    hasPreviousFile: fileIndex > 0,
+    hasNextFile: fileIndex < navigableFiles.length - 1,
     focusKind: classifyFocusTarget(document.activeElement),
     shortcutDialogOpen,
-  }), [activeTempSession, actionOpenTabs, activeTab, hunkMerge, loadedSourceCount, mode, selected, shortcutDialogOpen, stagedEntries, stagedTarget, tempMerge.retryOperation, tempOwnedTargetSide]);
+  }), [activeTempSession, actionOpenTabs, activeTab, fileIndex, hunkMerge, loadedSourceCount, mode, navigableFiles.length, selected, shortcutDialogOpen, stagedEntries, stagedTarget, tempMerge.retryOperation, tempOwnedTargetSide]);
+
+  // Opening from outside the tree also reveals the row it belongs to.
+  const openFromNavigation = useCallback((pair: ComparePair) => {
+    setSelectedSearchResult(undefined);
+    setExpandedPaths((current) => new Set([...current, ...ancestorPaths(pair.path)]));
+    void inspect(pair);
+  }, [inspect, setExpandedPaths]);
+  const goToFile = useCallback((offset: number) => {
+    const next = navigableFiles[fileIndex + offset];
+    if (next) openFromNavigation(next);
+  }, [fileIndex, navigableFiles, openFromNavigation]);
 
   const actionHandlers = useMemo<AppActionHandlers>(() => ({
     openLeftFile: () => void browse("left"),
@@ -2008,12 +2050,15 @@ export function App() {
       }
       void (searchContext === "files" ? runSearch() : findInCurrentDiff());
     },
+    toggleCommandPalette: () => setPaletteOpen((open) => !open),
     togglePreferences: () => setDrawerOpen((open) => !open),
     toggleShortcutDialog: () => updateShortcutDialogOpen((open) => !open),
     focusFiles,
     nextTab: () => focusRelativeTab(1),
     previousTab: () => focusRelativeTab(-1),
     closeActiveTab,
+    nextFile: () => goToFile(1),
+    previousFile: () => goToFile(-1),
     copyToLeft: () => void guardedCopy("right", "left"),
     copyToRight: () => void guardedCopy("left", "right"),
     takeAllToLeft: () => void guardedTakeAllTo("left"),
@@ -2032,6 +2077,7 @@ export function App() {
     findInCurrentDiff,
     focusFiles,
     focusRelativeTab,
+    goToFile,
     mode,
     refreshSources,
     runSearch,
@@ -2085,8 +2131,20 @@ export function App() {
       void dispatchAppAction(actionId, focusedContext, handlers);
     };
 
+    // Monaco reads this key as the start of a chord and stops the event, so the
+    // palette has to see it on the way down.
+    const handlePaletteKey = (event: KeyboardEvent) => {
+      if (matchShortcut(event, shortcutBindings()) !== "search.commandPalette") return;
+      event.stopPropagation();
+      handleKeyDown(event);
+    };
+
+    window.addEventListener("keydown", handlePaletteKey, true);
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handlePaletteKey, true);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [dispatchRegisteredAction]);
 
   useEffect(() => {
@@ -2163,6 +2221,18 @@ export function App() {
     );
   }
 
+  const treeToolbar = (
+    <TreeToolbar
+      name={mode === "text" ? "" : nameFilters[mode]}
+      onNameChange={(value) => setNameFilters((current) => ({ ...current, [mode]: value }))}
+      counts={mode === "compare" ? statusCounts : undefined}
+      statusFilter={statusFilter}
+      onStatusFilterChange={setStatusFilter}
+      onExpand={() => setTreeExpandAllVersion((version) => version + 1)}
+      onCollapse={() => setTreeCollapseAllVersion((version) => version + 1)}
+    />
+  );
+
   const diffView = (
     <DiffView
       mode={mode}
@@ -2204,6 +2274,14 @@ export function App() {
       }}
       onMergeAllToTemp={previewMergeAllToTemp}
       diffNavigator={diffNavigator}
+      fileNavigator={mode === "compare" ? {
+        current: fileIndex + 1,
+        total: navigableFiles.length,
+        canGoPrevious: fileIndex > 0,
+        canGoNext: fileIndex < navigableFiles.length - 1,
+        onPrevious: () => goToFile(-1),
+        onNext: () => goToFile(1),
+      } : undefined}
       staleEdit={staleEdit}
       onStaleReload={reloadStaleEntry}
       onStaleDismiss={dismissStaleEdit}
@@ -2242,6 +2320,22 @@ export function App() {
         onToggleDrawer={() => setDrawerOpen((open) => !open)}
       />
       <div className="app-workbench">
+      <div className="app-header" data-mode={mode}>
+      {mode !== "text" && (
+        <SourceChips
+          mode={mode}
+          archives={sourceChipArchives}
+          paths={paths}
+          pathErrors={pathErrors}
+          onPathChange={(side, value) => setPaths((current) => ({ ...current, [side]: value }))}
+          onOpenPath={(side, path) => void (mode === "single" ? openViewPath(path) : openPath(side, path))}
+          onBrowse={(side) => void browse(side)}
+          onBrowseFolder={(side) => void browseFolder(side)}
+          tempSession={activeTempSession}
+          tempBusy={tempMerge.busy !== undefined}
+          onCreateTempTarget={openCreateTempTarget}
+        />
+      )}
       <MenuBar
         mode={mode}
         stagedTarget={stagedTarget}
@@ -2271,22 +2365,7 @@ export function App() {
           else void clearStaged();
         }}
       />
-
-      {mode !== "text" && (
-        <SourceChips
-          mode={mode}
-          archives={sourceChipArchives}
-          paths={paths}
-          pathErrors={pathErrors}
-          onPathChange={(side, value) => setPaths((current) => ({ ...current, [side]: value }))}
-          onOpenPath={(side, path) => void (mode === "single" ? openViewPath(path) : openPath(side, path))}
-          onBrowse={(side) => void browse(side)}
-          onBrowseFolder={(side) => void browseFolder(side)}
-          tempSession={activeTempSession}
-          tempBusy={tempMerge.busy !== undefined}
-          onCreateTempTarget={openCreateTempTarget}
-        />
-      )}
+      </div>
 
       {mode !== "text" && searchOpen && (
         <aside className="search-surface" aria-label="Search workspace">
@@ -2318,7 +2397,7 @@ export function App() {
           </button>
         </aside>
       )}
-      <div className="work-area">
+      <Frame className="work-area" spacing="xs">
         <section className="workspace">
           {mode === "single" && (
             <ViewSourceTabs
@@ -2341,16 +2420,12 @@ export function App() {
                     }))
                   : openTabs.map((t) => ({ path: t.path, status: t.pair.status }))
               }
-              treeFilter={treeFilter}
               viewMode={viewMode}
               canShowSource={!!selected}
               canShowBytecode={pairHasClass(selected)}
               onSelectFiles={focusFiles}
               onSelectTab={(path) => focusTab(path)}
               onCloseTab={(path) => closeTab(path)}
-              onFilterChange={setTreeFilter}
-              onExpandTree={() => setTreeExpandAllVersion((version) => version + 1)}
-              onCollapseTree={() => setTreeCollapseAllVersion((version) => version + 1)}
               onShowSource={() => selected && void inspect(selected, true)}
               onShowBytecode={showBytecode}
             />
@@ -2380,14 +2455,17 @@ export function App() {
                 />
               </div>
             ) : mode === "single" ? (
-              <div className="view-workspace-split" role="tabpanel" aria-label="View source browser">
-                <div className="view-workspace-pane view-workspace-pane--tree">
+              <div className="split-panes" data-mode={mode} data-tree="side" style={{ "--tree-width": `${treeWidth}px` } as CSSProperties} role="tabpanel" aria-label="View source browser">
+                <div className="split-pane split-pane--tree">
+                  {treeToolbar}
                   <FileTree
                     visiblePairs={visiblePairs}
                     selected={selected}
                     stagedEntries={stagedEntries}
                     mode={mode}
-                    treeFilter={treeFilter}
+                    statusFilter={statusFilter}
+                    filtering={nameFilter !== ""}
+                    allFiltered={visiblePairs.length === 0 && displayedPairs.length > 0}
                     nestedPairs={activeViewSource?.nestedPairs ?? {}}
                     leftLabel={leftLabel}
                     rightLabel={rightLabel}
@@ -2403,19 +2481,24 @@ export function App() {
                     onExpandArchive={(fullPath) => void expandArchive(fullPath)}
                   />
                 </div>
-                <div className="view-workspace-pane view-workspace-pane--content">
+                <PaneResizer width={treeWidth} onResize={setTreeWidth} />
+                <div className="split-pane">
                   {diffView}
                 </div>
               </div>
             ) : (
-              <>
-                <div className="workspace-tabpanel" role="tabpanel" hidden={activeTab !== "files"}>
+              <div className="split-panes" data-mode={mode} data-tree={activeTab === "files" ? "full" : "side"} style={{ "--tree-width": `${treeWidth}px` } as CSSProperties}>
+                <div className="split-pane split-pane--tree" role="tabpanel">
+                  {treeToolbar}
                   <FileTree
+                    compact={activeTab !== "files"}
                     visiblePairs={visiblePairs}
                     selected={selected}
                     stagedEntries={stagedEntries}
                     mode={mode}
-                    treeFilter={treeFilter}
+                    statusFilter={statusFilter}
+                    filtering={nameFilter !== ""}
+                    allFiltered={visiblePairs.length === 0 && displayedPairs.length > 0}
                     nestedPairs={nestedPairs}
                     leftLabel={leftLabel}
                     rightLabel={rightLabel}
@@ -2431,10 +2514,11 @@ export function App() {
                     onExpandArchive={(fullPath) => void expandArchive(fullPath)}
                   />
                 </div>
-                <div className="workspace-tabpanel" role="tabpanel" hidden={activeTab === "files"}>
+                {activeTab !== "files" && <PaneResizer width={treeWidth} onResize={setTreeWidth} />}
+                <div className="split-pane" role="tabpanel" hidden={activeTab === "files"}>
                   {diffView}
                 </div>
-              </>
+              </div>
             )}
           </div>
         </section>
@@ -2457,7 +2541,7 @@ export function App() {
           }}
           onClose={() => setDrawerOpen(false)}
         />
-      </div>
+      </Frame>
       <StatusBar
         message={message}
         searching={searching}
@@ -2466,6 +2550,15 @@ export function App() {
         tempStagedCount={tempTargetPendingOps.length}
         tempConflictCount={tempConflictCount}
         updatePrompt={updatePrompt}
+      />
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        context={{ ...actionContext, focusKind: "none" }}
+        pairs={navigableFiles}
+        platform={currentPlatform()}
+        onRun={(id) => void dispatchRegisteredAction(id, null)}
+        onOpenFile={openFromNavigation}
       />
       <KeyboardShortcutsDialog
         open={shortcutDialogOpen}

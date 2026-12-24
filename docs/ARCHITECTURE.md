@@ -190,9 +190,15 @@ packaging where supported.
   it is gone. View stays correct by reloading instead of by refusing - see the
   two bullets below - and a command that really fails keeps its message on
   screen in the problem bar rather than flashing through the status line.
-- Diff status colouring is scoped to `.tree-two-pane` and keyed on `.tree-row`,
-  so an expandable archive is coloured like the loose files beside it while
-  View mode stays neutral (every View entry is `onlyLeft`).
+- Diff status colour lives on `.status-chip`, which `FileTree` renders only in
+  Compare, for files and expandable archives alike. Entry names stay neutral, so
+  View never reads as a diff (every View entry is `onlyLeft`). Left is the old
+  side: `onlyLeft` is `−` and red, `onlyRight` is `+` and green, as in the diff
+  editor.
+- `FileTree` flattens the open tree into rows of one fixed height and renders
+  only a window of them above 200 rows. The height is `ROW_HEIGHT` in the
+  component, passed to CSS as `--tree-row-height`; a row that grows breaks the
+  scroll arithmetic.
 - `view_source_snapshot` and `commit_view` re-open a View source whose file
   changed on disk, so a save made from Compare (or Finder) does not leave View
   unable to commit. They re-open even while edits are staged: the plan holds
@@ -261,10 +267,17 @@ context overlays: search, preferences, pending changes, confirmations
 ```
 
 `src/app/App.tsx` composes the workflow controllers and feature surfaces.
-`MenuBar`, `SourceChips`, `WorkspaceTabs`, `FileTree`, `DiffView`, `SearchBar`,
-`SearchResultsPanel`, `ConfigDrawer`, and `StatusBar` render state and emit
+`MenuBar`, `SourceChips`, `WorkspaceTabs`, `TreeToolbar`, `FileTree`, `DiffView`,
+`SearchBar`, `SearchResultsPanel`, `CommandPalette`, `ConfigDrawer`, and
+`StatusBar` render state and emit
 typed intent callbacks. Search opens on demand and closes after result
 selection, so the contextual surface cannot block the Files navigator.
+
+Opening a Compare entry keeps the tree beside the diff as one column with a
+trailing status; the Files tab returns to the aligned two-pane tree. Below 720px
+the diff takes the full width. Previous/next file and the command palette follow
+the tree order under the active filters and are ordinary entries in the action
+registry, mirrored by the native menu in `src-tauri/src/menu.rs`.
 
 View mode is a multi-source inspector with source tabs, a single-column tree
 for the active source, and per-source entry tabs. It uses View-specific state
@@ -274,7 +287,7 @@ and preserve the same atomic rewrite/backup contract as Compare. Decompiled
 classes, binary entries, signed archives, and entries inside nested archives
 remain read-only. The entry preview carries the backend's `editable` verdict, so
 the editor never unlocks an entry that staging would reject: preview content is
-decoded lossily and cannot reveal invalid UTF-8 or NUL bytes on its own. Compare-only tree filters, the Compare content-line filter,
+decoded lossily and cannot reveal invalid UTF-8 or NUL bytes on its own. The Compare status filter, the Compare content-line filter,
 and cross-side merge controls do not render in View. The content filter is
 display-only: it leaves Monaco's original models, line coordinates, navigation,
 and staged merge operations intact.

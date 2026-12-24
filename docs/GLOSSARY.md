@@ -4,6 +4,12 @@
 
 An AI coding collaborator operating inside the repository.
 
+## Left And Right
+
+In Compare, left is the old side and right is the new side. An entry that exists
+only on the right is an addition (`+`); one that exists only on the left is a
+removal (`−`).
+
 ## Product Contract
 
 The current expected behavior of the product. Product docs plus executable tests

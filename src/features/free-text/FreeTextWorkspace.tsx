@@ -41,7 +41,7 @@ export function FreeTextWorkspace({
   onSelectResult,
 }: FreeTextWorkspaceProps) {
   const activeResult = history.find((entry) => entry.id === activeResultId);
-  const monacoTheme = effectiveColorPattern === "light" ? "light" : "vs-dark";
+  const monacoTheme = effectiveColorPattern === "light" ? "lcdiff-light" : "lcdiff-dark";
   const editorOptions = useMemo<editor.IEditorConstructionOptions>(() => ({
     fontFamily: editorFontFamilyForCss(preferences.editor.fontFamily),
     fontSize: preferences.editor.fontSize,

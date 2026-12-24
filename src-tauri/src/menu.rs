@@ -49,6 +49,12 @@ pub(crate) const MENU_ACTIONS: &[(&str, &str, &str, &str)] = &[
         "CmdOrCtrl+Enter",
     ),
     (
+        "Search",
+        "search.commandPalette",
+        "Command Palette",
+        "CmdOrCtrl+K",
+    ),
+    (
         "View",
         "view.togglePreferences",
         "Toggle Preferences",
@@ -72,6 +78,18 @@ pub(crate) const MENU_ACTIONS: &[(&str, &str, &str, &str)] = &[
         "workspace.closeTab",
         "Close Active Tab",
         "CmdOrCtrl+W",
+    ),
+    (
+        "Workspace",
+        "workspace.nextFile",
+        "Next File",
+        "CmdOrCtrl+Shift+]",
+    ),
+    (
+        "Workspace",
+        "workspace.previousFile",
+        "Previous File",
+        "CmdOrCtrl+Shift+[",
     ),
     ("Merge", "merge.copyToLeft", "Copy Entry To Left", "Alt+["),
     ("Merge", "merge.copyToRight", "Copy Entry To Right", "Alt+]"),

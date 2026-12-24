@@ -12,7 +12,7 @@ const pairs: ComparePair[] = [
 function setup(overrides = {}) {
   const props = {
     visiblePairs: pairs, selected: undefined, stagedEntries: {}, mode: "compare" as const,
-    treeFilter: "all" as const, nestedPairs: {}, onExpandArchive: vi.fn(),
+    nestedPairs: {}, onExpandArchive: vi.fn(),
     onInspect: vi.fn(), onSelect: vi.fn(), onCopy: vi.fn(), onUnstage: vi.fn(),
     ...overrides,
   };
@@ -144,7 +144,6 @@ describe("FileTree", () => {
         visiblePairs={archivePairs}
         stagedEntries={{}}
         mode="compare"
-        treeFilter="all"
         nestedPairs={{}}
         onInspect={() => {}}
         onSelect={() => {}}
@@ -174,7 +173,7 @@ describe("FileTree", () => {
         visiblePairs={archivePairs}
         stagedEntries={{}}
         mode="compare"
-        treeFilter="diff"
+        statusFilter={new Set(["different"] as const)}
         nestedPairs={nestedPairs}
         onInspect={() => {}}
         onSelect={() => {}}
@@ -204,7 +203,7 @@ describe("FileTree", () => {
         visiblePairs={archivePairs}
         stagedEntries={{}}
         mode="single"
-        treeFilter="diff"
+        statusFilter={new Set(["different"] as const)}
         nestedPairs={nestedPairs}
         onInspect={() => {}}
         onSelect={() => {}}
@@ -220,6 +219,59 @@ describe("FileTree", () => {
   });
 });
 
+describe("FileTree keyboard and windowing", () => {
+  const active = () => (document.activeElement as HTMLElement).dataset.path;
+
+  it("moves with the arrow keys and opens and closes folders", () => {
+    setup();
+    screen.getAllByText("com")[0].closest("button")!.focus();
+    const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+
+    press("ArrowRight");
+    press("ArrowDown");
+    expect(active()).toBe("com/example");
+    press("ArrowLeft");
+    expect(active()).toBe("com");
+    press("ArrowLeft");
+    expect(screen.queryByText("example")).not.toBeInTheDocument();
+    press("End");
+    expect(active()).toBe("top.txt");
+    press("Home");
+    expect(active()).toBe("com");
+  });
+
+  it("is a single tab stop", () => {
+    const { container } = setup();
+    expect(container.querySelectorAll('.tree-row[tabindex="0"]')).toHaveLength(1);
+  });
+
+  it("renders only a window of a large tree and keeps every row reachable", () => {
+    const many = Array.from({ length: 5000 }, (_, index): ComparePair => {
+      const path = `f${String(index).padStart(4, "0")}.txt`;
+      return { path, status: "onlyLeft", left: { path, kind: "text" } };
+    });
+    const { container } = setup({ visiblePairs: many });
+    expect(container.querySelectorAll(".tree-row").length).toBeLessThan(120);
+    container.querySelector<HTMLElement>(".tree-row")!.focus();
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(active()).toBe("f4999.txt");
+  });
+
+  it("opens folders while filtering and restores the user's expansion afterwards", () => {
+    const { rerender, props } = setup({ filtering: true });
+    expect(screen.getAllByText("App.class").length).toBe(2);
+    fireEvent.click(screen.getAllByText("example")[0].closest("button")!);
+    expect(screen.queryByText("App.class")).not.toBeInTheDocument();
+    rerender(<FileTree {...props} filtering={false} />);
+    expect(screen.queryByText("example")).not.toBeInTheDocument();
+  });
+
+  it("explains when the filters hide every file", () => {
+    setup({ visiblePairs: [], allFiltered: true });
+    expect(screen.getByText("No files match the filters")).toBeInTheDocument();
+  });
+});
+
 describe("FileTree bulk selection", () => {
   const bulkPairs: ComparePair[] = [
     { path: "a.txt", status: "different", left: { path: "a.txt", kind: "text" }, right: { path: "a.txt", kind: "text" } },
@@ -230,7 +282,7 @@ describe("FileTree bulk selection", () => {
   function setupBulk(overrides = {}) {
     const props = {
       visiblePairs: bulkPairs, selected: undefined, stagedEntries: {}, mode: "compare" as const,
-      treeFilter: "all" as const, nestedPairs: {}, onExpandArchive: vi.fn(),
+      nestedPairs: {}, onExpandArchive: vi.fn(),
       onInspect: vi.fn(), onSelect: vi.fn(), onCopy: vi.fn(), onUnstage: vi.fn(), onCopyMany: vi.fn(),
       ...overrides,
     };

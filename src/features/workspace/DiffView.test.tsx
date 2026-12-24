@@ -190,7 +190,7 @@ describe("DiffView", () => {
 
     expect(editorMock).toHaveBeenCalledTimes(1);
     expect(editorMock.mock.calls[0]?.[0]).toMatchObject({
-      theme: "light",
+      theme: "lcdiff-light",
       options: {
         fontFamily: "\"LCDiff Editor Font Menlo\", \"Menlo\", ui-monospace, monospace",
         fontSize: 16,
@@ -213,7 +213,7 @@ describe("DiffView", () => {
 
     expect(diffEditorMock).toHaveBeenCalledTimes(1);
     expect(diffEditorMock.mock.calls[0]?.[0]).toMatchObject({
-      theme: "vs-dark",
+      theme: "lcdiff-dark",
       options: {
         fontFamily: "\"LCDiff Editor Font Cascadia Code\", \"Cascadia Code\", ui-monospace, monospace",
         fontSize: 15,

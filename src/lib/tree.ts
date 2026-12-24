@@ -1,4 +1,4 @@
-import type { ComparePair, TreeFilter } from "@/lib/types";
+import type { ComparePair, StatusFilter } from "@/lib/types";
 
 export interface TreeFolder {
   kind: "folder";
@@ -132,8 +132,37 @@ export function isArchiveKind(pair: ComparePair): boolean {
   return pair.left?.kind === "archive" || pair.right?.kind === "archive";
 }
 
-export function pairPassesTreeFilter(pair: ComparePair, filter: TreeFilter): boolean {
-  if (filter === "all") return true;
-  if (filter === "same") return pair.status === "identical";
-  return pair.status !== "identical";
+export function fullPathOf(basePath: string, nodePath: string): string {
+  return basePath ? `${basePath}!/${nodePath}` : nodePath;
+}
+
+/** Trees for every nested archive already loaded, keyed by the archive's full path. */
+export function buildNestedTrees(
+  nestedPairs: Record<string, ComparePair[]>,
+  filter?: StatusFilter,
+): Map<string, TreeNode[]> {
+  return new Map(Object.entries(nestedPairs).map(([path, children]) => [
+    path,
+    buildTree(filter ? children.filter((child) => filter.has(child.status)) : children),
+  ]));
+}
+
+/** Every inspectable file in tree order, including loaded nested archive entries. */
+export function orderedFiles(nodes: TreeNode[], nestedTrees: Map<string, TreeNode[]>): ComparePair[] {
+  const files: ComparePair[] = [];
+  const walk = (level: TreeNode[], basePath: string) => {
+    for (const node of level) {
+      const path = fullPathOf(basePath, node.path);
+      if (node.kind === "folder") walk(node.children, basePath);
+      else if (isArchiveKind(node.pair)) walk(nestedTrees.get(path) ?? [], path);
+      else files.push(basePath ? { ...node.pair, path } : node.pair);
+    }
+  };
+  walk(nodes, "");
+  return files;
+}
+
+/** Folder and archive paths that must be open for `path` to be visible. */
+export function ancestorPaths(path: string): string[] {
+  return [...path.matchAll(/\//g)].map(({ index }) => path.slice(0, index).replace(/!$/, ""));
 }

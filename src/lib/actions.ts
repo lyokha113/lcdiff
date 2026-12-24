@@ -24,6 +24,8 @@ export interface AppActionContext {
   stagedCount: number;
   loadedSourceCount: number;
   hunkMerge: boolean;
+  hasPreviousFile: boolean;
+  hasNextFile: boolean;
   focusKind: FocusKind;
   shortcutDialogOpen: boolean;
 }
@@ -38,12 +40,15 @@ export interface AppActionHandlers {
   clearStaged: () => void | Promise<void>;
   toggleSearch: () => void | Promise<void>;
   runContextualSearch: () => void | Promise<void>;
+  toggleCommandPalette: () => void | Promise<void>;
   togglePreferences: () => void | Promise<void>;
   toggleShortcutDialog: () => void | Promise<void>;
   focusFiles: () => void | Promise<void>;
   nextTab: () => void | Promise<void>;
   previousTab: () => void | Promise<void>;
   closeActiveTab: () => void | Promise<void>;
+  nextFile: () => void | Promise<void>;
+  previousFile: () => void | Promise<void>;
   copyToLeft: () => void | Promise<void>;
   copyToRight: () => void | Promise<void>;
   takeAllToLeft: () => void | Promise<void>;
@@ -80,11 +85,14 @@ export const ACTION_DEFINITIONS = [
   { id: "edit.clearStaged", label: "Clear Staged Changes", group: "Edit", shortcut: "CmdOrCtrl+Shift+Backspace", contentChanging: true },
   { id: "search.toggle", label: "Toggle Search", group: "Search", shortcut: "CmdOrCtrl+F" },
   { id: "search.runContextual", label: "Run Search Or Find", group: "Search", shortcut: "CmdOrCtrl+Enter" },
+  { id: "search.commandPalette", label: "Command Palette", group: "Search", shortcut: "CmdOrCtrl+K" },
   { id: "view.togglePreferences", label: "Toggle Preferences", group: "View", shortcut: "CmdOrCtrl+," },
   { id: "workspace.focusFiles", label: "Focus Files", group: "Workspace", shortcut: "CmdOrCtrl+1" },
   { id: "workspace.nextTab", label: "Next Tab", group: "Workspace", shortcut: "Ctrl+Tab" },
   { id: "workspace.previousTab", label: "Previous Tab", group: "Workspace", shortcut: "Ctrl+Shift+Tab" },
   { id: "workspace.closeTab", label: "Close Active Tab", group: "Workspace", shortcut: "CmdOrCtrl+W" },
+  { id: "workspace.nextFile", label: "Next File", group: "Workspace", shortcut: "CmdOrCtrl+Shift+]" },
+  { id: "workspace.previousFile", label: "Previous File", group: "Workspace", shortcut: "CmdOrCtrl+Shift+[" },
   { id: "merge.copyToLeft", label: "Copy Entry To Left", group: "Merge", shortcut: "Alt+[", contentChanging: true },
   { id: "merge.copyToRight", label: "Copy Entry To Right", group: "Merge", shortcut: "Alt+]", contentChanging: true },
   { id: "merge.takeAllToLeft", label: "Take All Into Left", group: "Merge", shortcut: "Alt+Shift+[", contentChanging: true },
@@ -111,12 +119,15 @@ const ACTION_HANDLERS: Record<AppActionId, AppActionHandlerName> = {
   "edit.clearStaged": "clearStaged",
   "search.toggle": "toggleSearch",
   "search.runContextual": "runContextualSearch",
+  "search.commandPalette": "toggleCommandPalette",
   "view.togglePreferences": "togglePreferences",
   "help.showShortcuts": "toggleShortcutDialog",
   "workspace.focusFiles": "focusFiles",
   "workspace.nextTab": "nextTab",
   "workspace.previousTab": "previousTab",
   "workspace.closeTab": "closeActiveTab",
+  "workspace.nextFile": "nextFile",
+  "workspace.previousFile": "previousFile",
   "merge.copyToLeft": "copyToLeft",
   "merge.copyToRight": "copyToRight",
   "merge.takeAllToLeft": "takeAllToLeft",
@@ -166,6 +177,10 @@ export function getActionState(actionId: AppActionId, context: AppActionContext)
       return context.openTabs.length > 0 ? enabled() : blocked("Open a diff tab before switching tabs.");
     case "workspace.closeTab":
       return context.activeTab === "files" ? blocked("Open a diff tab before closing a tab.") : enabled();
+    case "workspace.nextFile":
+      return context.hasNextFile ? enabled() : blocked("No next file in the tree.");
+    case "workspace.previousFile":
+      return context.hasPreviousFile ? enabled() : blocked("No previous file in the tree.");
     case "merge.copyToLeft":
       return context.selectedCanCopyLeft ? enabled() : blocked("Select an entry before copying to the left.");
     case "merge.copyToRight":

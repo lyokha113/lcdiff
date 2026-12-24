@@ -469,7 +469,7 @@ try {
   if (lightPreferencesState.rootEffectiveColorPattern !== "light") {
     throw new Error(`document root did not receive light mode: ${lightPreferencesState.rootEffectiveColorPattern}`);
   }
-  if (lightPreferencesState.rootBackgroundToken !== "#edf2f7") {
+  if (lightPreferencesState.rootBackgroundToken !== "#f4f4f5") {
     throw new Error(`document root did not receive light variables: ${lightPreferencesState.rootBackgroundToken}`);
   }
   if (lightPreferencesState.bodyBackground.includes("#10131a")) {
@@ -595,7 +595,7 @@ try {
   if (await textPage.locator(".free-text-result-panel .monaco-diff-editor").count()) {
     throw new Error("Free text rendered a diff result before the user confirmed comparison");
   }
-  if (await textPage.getByRole("group", { name: "Tree filter" }).count()) {
+  if (await textPage.getByRole("group", { name: "Filter by status" }).count()) {
     throw new Error("Free text rendered the compare-only tree filter");
   }
   await textPage.getByRole("button", { name: "Clear drafts", exact: true }).waitFor({ timeout: 5_000 });
@@ -1039,14 +1039,17 @@ try {
   await archiveInput().press("Enter");
   await closePopover(rightSourceTrigger);
 
-  // Tree filter in the workspace tab strip: Identical hides non-identical rows.
-  await mockedPage.getByRole("button", { name: "Identical" }).click();
+  // Alt-click solos a status: Identical hides non-identical rows.
+  const statusFilter = mockedPage.getByRole("group", { name: "Filter by status" });
+  await statusFilter.getByRole("button", { name: /Show identical files/ }).click({ modifiers: ["Alt"] });
   await mockedPage.locator(".tree-file", { hasText: "right-only.txt" }).waitFor({ state: "detached", timeout: 5_000 });
   if (await mockedPage.locator(".tree-file", { hasText: "left-only.txt" }).count()) {
     throw new Error("Identical filter still showed left-only row");
   }
   // Restore the differences view for the subsequent search assertions.
-  await mockedPage.getByRole("button", { name: "Differences" }).click();
+  for (const name of ["identical", "modified", "meta only", "left only", "right only"]) {
+    await statusFilter.getByRole("button", { name: new RegExp(`Show ${name} files`) }).click();
+  }
   await mockedPage.locator(".tree-folder", { hasText: "com" }).waitFor({ timeout: 5_000 });
   if (await mockedPage.locator(".tree-file", { hasText: "App.class" }).count()) {
     throw new Error("Populated Files tree showed nested files before Expand all");
@@ -1118,24 +1121,23 @@ try {
     }
   }
 
-  // Compare must keep its diff status colouring: scoping the rules to
-  // `.tree-two-pane` may not silently drop it along with the View leak.
+  // Compare carries its status colour on the chip; names stay neutral.
   const compareStatusColour = await mockedPage.evaluate(() => {
     const rgb = (hex) => {
       const [r, g, b] = hex.replace("#", "").match(/.{2}/g).map((pair) => parseInt(pair, 16));
       return `rgb(${r}, ${g}, ${b})`;
     };
     const token = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    const nameColour = (selector) => {
+    const chipColour = (selector) => {
       const row = document.querySelector(selector);
-      const name = row?.querySelector(".tree-name");
-      return name ? getComputedStyle(name).color : null;
+      const chip = row?.querySelector(".status-chip");
+      return chip ? getComputedStyle(chip).color : null;
     };
     return {
-      different: [nameColour(".tree-file.different"), rgb(token("--status-diff-text"))],
-      onlyLeft: [nameColour(".tree-file.onlyLeft"), rgb(token("--status-left-text"))],
-      onlyRight: [nameColour(".tree-file.onlyRight"), rgb(token("--status-right-text"))],
-      archiveOnlyLeft: [nameColour(".tree-folder.onlyLeft"), rgb(token("--status-left-text"))],
+      different: [chipColour(".tree-file.different"), rgb(token("--status-diff-text"))],
+      onlyLeft: [chipColour(".tree-file.onlyLeft"), rgb(token("--status-left-text"))],
+      onlyRight: [chipColour(".tree-file.onlyRight"), rgb(token("--status-right-text"))],
+      archiveOnlyLeft: [chipColour(".tree-folder.onlyLeft"), rgb(token("--status-left-text"))],
     };
   });
   for (const [status, [actual, expected]] of Object.entries(compareStatusColour)) {
@@ -1170,7 +1172,6 @@ try {
   await mockedPage.locator("text=right text content for right-only.txt").waitFor({ timeout: 5_000 });
 
   await showFilesTab();
-  await mockedPage.getByRole("button", { name: "Differences" }).click();
   await mockedPage.getByRole("button", { name: "Toggle search" }).click();
   await mockedPage.getByText("Clear results", { exact: true }).waitFor({ timeout: 5_000 });
   await mockedPage.getByRole("button", { name: "Clear results" }).click();
@@ -1461,7 +1462,7 @@ try {
   if (await mockedPage.getByRole("button", { name: "Change right source", exact: true }).count()) {
     throw new Error("View mode still rendered the right source chip");
   }
-  if (await mockedPage.getByRole("group", { name: "Tree filter" }).count()) {
+  if (await mockedPage.getByRole("group", { name: "Filter by status" }).count()) {
     throw new Error("View mode still rendered the compare-only tree filter");
   }
   await openLeftPopover();
@@ -1616,7 +1617,7 @@ try {
   // Back to Compare: right chip returns and no disposed Monaco owner is touched.
   await mockedPage.getByRole("button", { name: "Compare mode" }).click();
   await mockedPage.getByRole("button", { name: "Change right source", exact: true }).waitFor({ timeout: 5_000 });
-  await mockedPage.getByRole("group", { name: "Tree filter" }).waitFor({ timeout: 5_000 });
+  await mockedPage.getByRole("group", { name: "Filter by status" }).waitFor({ timeout: 5_000 });
   await openLeftPopover();
   await archiveInput().fill("/fixtures/left.jar");
   await archiveInput().press("Enter");

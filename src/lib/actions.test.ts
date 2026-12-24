@@ -23,6 +23,8 @@ function context(overrides: Partial<AppActionContext> = {}): AppActionContext {
     stagedCount: 0,
     loadedSourceCount: 0,
     hunkMerge: false,
+    hasPreviousFile: false,
+    hasNextFile: false,
     focusKind: "none",
     shortcutDialogOpen: false,
     ...overrides,
@@ -40,12 +42,15 @@ function handlers(): AppActionHandlers {
     clearStaged: vi.fn(),
     toggleSearch: vi.fn(),
     runContextualSearch: vi.fn(),
+    toggleCommandPalette: vi.fn(),
     togglePreferences: vi.fn(),
     toggleShortcutDialog: vi.fn(),
     focusFiles: vi.fn(),
     nextTab: vi.fn(),
     previousTab: vi.fn(),
     closeActiveTab: vi.fn(),
+    nextFile: vi.fn(),
+    previousFile: vi.fn(),
     copyToLeft: vi.fn(),
     copyToRight: vi.fn(),
     takeAllToLeft: vi.fn(),
@@ -99,11 +104,14 @@ describe("action registry", () => {
       },
       { id: "search.toggle", label: "Toggle Search", group: "Search", shortcut: "CmdOrCtrl+F" },
       { id: "search.runContextual", label: "Run Search Or Find", group: "Search", shortcut: "CmdOrCtrl+Enter" },
+      { id: "search.commandPalette", label: "Command Palette", group: "Search", shortcut: "CmdOrCtrl+K" },
       { id: "view.togglePreferences", label: "Toggle Preferences", group: "View", shortcut: "CmdOrCtrl+," },
       { id: "workspace.focusFiles", label: "Focus Files", group: "Workspace", shortcut: "CmdOrCtrl+1" },
       { id: "workspace.nextTab", label: "Next Tab", group: "Workspace", shortcut: "Ctrl+Tab" },
       { id: "workspace.previousTab", label: "Previous Tab", group: "Workspace", shortcut: "Ctrl+Shift+Tab" },
       { id: "workspace.closeTab", label: "Close Active Tab", group: "Workspace", shortcut: "CmdOrCtrl+W" },
+      { id: "workspace.nextFile", label: "Next File", group: "Workspace", shortcut: "CmdOrCtrl+Shift+]" },
+      { id: "workspace.previousFile", label: "Previous File", group: "Workspace", shortcut: "CmdOrCtrl+Shift+[" },
       { id: "merge.copyToLeft", label: "Copy Entry To Left", group: "Merge", shortcut: "Alt+[", contentChanging: true },
       { id: "merge.copyToRight", label: "Copy Entry To Right", group: "Merge", shortcut: "Alt+]", contentChanging: true },
       { id: "merge.takeAllToLeft", label: "Take All Into Left", group: "Merge", shortcut: "Alt+Shift+[", contentChanging: true },
@@ -112,6 +120,13 @@ describe("action registry", () => {
       { id: "merge.moveHunkToRight", label: "Move Hunk Into Right", group: "Merge", shortcut: "CmdOrCtrl+Alt+]", contentChanging: true },
       { id: "help.showShortcuts", label: "Keyboard Shortcuts", group: "Help", shortcut: "CmdOrCtrl+/" },
     ]);
+  });
+
+  it("enables file navigation only when a neighbouring file exists", () => {
+    expect(getActionState("workspace.nextFile", context()).enabled).toBe(false);
+    expect(getActionState("workspace.nextFile", context({ hasNextFile: true })).enabled).toBe(true);
+    expect(getActionState("workspace.previousFile", context({ hasNextFile: true })).enabled).toBe(false);
+    expect(getActionState("workspace.previousFile", context({ hasPreviousFile: true })).enabled).toBe(true);
   });
 
   it("keeps action ids and shortcuts unique", () => {

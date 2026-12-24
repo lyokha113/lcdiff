@@ -6,8 +6,8 @@ describe("statusPresentation", () => {
   const cases: Array<[PairStatus, string, string, string]> = [
     ["different", "M", "modified", "status-different"],
     ["differentMetadataOnly", "M̃", "meta only", "status-meta"],
-    ["onlyLeft", "+", "left only", "status-onlyLeft"],
-    ["onlyRight", "−", "right only", "status-onlyRight"],
+    ["onlyLeft", "−", "left only", "status-onlyLeft"],
+    ["onlyRight", "+", "right only", "status-onlyRight"],
     ["identical", "≡", "identical", "status-identical"],
   ];
   it.each(cases)("maps %s", (status, glyph, label, className) => {

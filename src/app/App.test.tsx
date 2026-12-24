@@ -1141,8 +1141,9 @@ describe("App file-merge wiring", () => {
     await browseViewSource(user);
     expect(screen.queryByText("entry.json")).not.toBeInTheDocument();
 
+    // Compare returns to its open diff, where the tree is a single column.
     await switchMode("Compare");
-    expect(screen.getAllByText("child.json")).toHaveLength(2);
+    expect(screen.getAllByText("child.json")).toHaveLength(1);
     await switchMode("View");
     expect(screen.queryByText("entry.json")).not.toBeInTheDocument();
   });
@@ -2805,16 +2806,46 @@ describe("App file-merge wiring", () => {
     expect(screen.getAllByText("config.json").length).toBeGreaterThan(0);
     expect(screen.queryByText("same.txt")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Identical" }));
+    await user.keyboard("{Alt>}");
+    await user.click(screen.getByRole("button", { name: /Show identical files/ }));
+    await user.keyboard("{/Alt}");
     expect(await screen.findAllByText("same.txt")).toHaveLength(2);
     expect(
       Array.from(document.querySelectorAll(".tree-file"))
         .some((row) => row.textContent?.includes("config.json")),
     ).toBe(false);
 
-    await user.click(screen.getByRole("button", { name: "All" }));
+    await user.click(screen.getByRole("button", { name: /Show modified files/ }));
     expect((await screen.findAllByText("same.txt")).length).toBeGreaterThan(0);
     expect(screen.getAllByText("config.json").length).toBeGreaterThan(0);
+  });
+
+  it("steps between files and opens files and commands from the palette", async () => {
+    const file = (path: string) => ({
+      path,
+      status: "different" as const,
+      left: { path, kind: "text" as const },
+      right: { path, kind: "text" as const },
+    });
+    invoke.mockImplementation((cmd, args) => cmd === "compute_diff"
+      ? Promise.resolve({ pairs: [...onePairDiff.pairs, file("nested/deep.json"), file("zeta.json")] })
+      : defaultInvoke(cmd, args));
+    const user = userEvent.setup();
+    const selected = () => document.querySelector<HTMLElement>(".tree-row.selected")?.dataset.path;
+    await driveIntoFileCompare(user);
+
+    await user.click(screen.getByRole("button", { name: "Next file" }));
+    await waitFor(() => expect(selected()).toBe("zeta.json"));
+    expect(screen.getByRole("button", { name: "Next file" })).toBeDisabled();
+
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", ctrlKey: true });
+    await user.type(await screen.findByRole("combobox", { name: "Search files and commands" }), "deep{Enter}");
+    // The entry sits in a collapsed folder, so opening it has to reveal the row.
+    await waitFor(() => expect(selected()).toBe("nested/deep.json"));
+
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", ctrlKey: true });
+    await user.type(await screen.findByRole("combobox", { name: "Search files and commands" }), "keyboard shortcuts{Enter}");
+    expect(await screen.findByRole("dialog", { name: "Keyboard Shortcuts" })).toBeInTheDocument();
   });
 
   it("allows editing the existing text pane in a one-sided Compare preview", async () => {
@@ -2893,7 +2924,7 @@ describe("App file-merge wiring", () => {
     await browseViewSource(user);
 
     expect(screen.getByRole("main", { name: "Source workspace" })).toBeInTheDocument();
-    expect(screen.queryByRole("group", { name: "Tree filter" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Filter by status" })).not.toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Tree expansion" })).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Actions into left pane" })).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Actions into right pane" })).not.toBeInTheDocument();
@@ -3433,7 +3464,7 @@ describe("App file-merge wiring", () => {
     await waitFor(() => expect(shell.dataset.colorPattern).toBe("light"));
     expect(shell.dataset.effectiveColorPattern).toBe("light");
     expect(document.documentElement.dataset.effectiveColorPattern).toBe("light");
-    expect(document.documentElement.style.getPropertyValue("--background")).toBe("#edf2f7");
+    expect(document.documentElement.style.getPropertyValue("--background")).toBe("#f4f4f5");
     expect(shell.style.getPropertyValue("--lcdiff-editor-font-size")).toBe("");
   });
 

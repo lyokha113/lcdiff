@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTree, isArchiveKind, isDirectoryPair, pairPassesTreeFilter, type TreeFolder, type TreeFile } from "@/lib/tree";
+import { ancestorPaths, buildNestedTrees, buildTree, isArchiveKind, isDirectoryPair, orderedFiles, type TreeFolder, type TreeFile } from "@/lib/tree";
 import type { ComparePair } from "@/lib/types";
 
 const pairs: ComparePair[] = [
@@ -184,28 +184,28 @@ describe("isArchiveKind", () => {
   });
 });
 
-describe("pairPassesTreeFilter", () => {
-  const diffPair = { path: "a", status: "different" } as ComparePair;
-  const leftPair = { path: "b", status: "onlyLeft" } as ComparePair;
-  const samePair = { path: "c", status: "identical" } as ComparePair;
-  const metaPair = { path: "d", status: "differentMetadataOnly" } as ComparePair;
-
-  it("all passes everything", () => {
-    for (const p of [diffPair, leftPair, samePair, metaPair]) {
-      expect(pairPassesTreeFilter(p, "all")).toBe(true);
-    }
+describe("orderedFiles", () => {
+  it("walks files in tree order and includes loaded, filtered archive entries", () => {
+    const archive: ComparePair = { path: "lib/a.jar", status: "different", left: { path: "lib/a.jar", kind: "archive" } };
+    const nested = buildNestedTrees({
+      "lib/a.jar": [
+        { path: "z.txt", status: "different", left: { path: "z.txt", kind: "text" } },
+        { path: "same.txt", status: "identical", left: { path: "same.txt", kind: "text" } },
+      ],
+    }, new Set(["different"] as const));
+    expect(orderedFiles(buildTree([...pairs, archive]), nested).map((pair) => pair.path)).toEqual([
+      "assets/blob.bin",
+      "com/example/App.class",
+      "com/example/Meta.class",
+      "lib/a.jar!/z.txt",
+      "top.txt",
+    ]);
   });
+});
 
-  it("diff passes everything except identical", () => {
-    expect(pairPassesTreeFilter(diffPair, "diff")).toBe(true);
-    expect(pairPassesTreeFilter(leftPair, "diff")).toBe(true);
-    expect(pairPassesTreeFilter(metaPair, "diff")).toBe(true);
-    expect(pairPassesTreeFilter(samePair, "diff")).toBe(false);
-  });
-
-  it("same passes only identical", () => {
-    expect(pairPassesTreeFilter(samePair, "same")).toBe(true);
-    expect(pairPassesTreeFilter(diffPair, "same")).toBe(false);
-    expect(pairPassesTreeFilter(leftPair, "same")).toBe(false);
+describe("ancestorPaths", () => {
+  it("lists the folders and archives above an entry", () => {
+    expect(ancestorPaths("top.txt")).toEqual([]);
+    expect(ancestorPaths("lib/a.jar!/org/x.txt")).toEqual(["lib", "lib/a.jar", "lib/a.jar!/org"]);
   });
 });

@@ -27,8 +27,8 @@
 
 ### Compare archives and folders
 
-Load both sides, filter the tree by status, and open any matching entry as a
-source, bytecode, text, metadata, or hex diff. In a Compare tab, switch line
+Load both sides, filter the tree by name or status, and open any matching entry
+beside the tree as a source, bytecode, text, metadata, or hex diff. In a Compare tab, switch line
 display between all content and differences to collapse long unchanged regions.
 
 ![LCDiff Compare workspace with two Java archives](docs/images/lcdiff-compare.png)
@@ -50,7 +50,7 @@ source its own entry workspace.
 | Three focused workspaces | **View** for inspection and staged edits to supported text entries, **Compare** for archive diff/merge, and **Free text** for pasted or typed snippets. Each keeps its in-session context when you switch modes. |
 | Broad source support | Open JAR, ZIP, WAR, EAR, directories, and common text files from pickers, drag-and-drop, or the operating system. |
 | Lazy archive browser | Navigate large archives without eagerly extracting everything; nested archives expand only when requested. |
-| Structural comparison | CRC-based added, removed, changed, metadata-only, and identical states with aligned left/right trees and file-status filters. Drop exactly two sources together to open a Compare pair, and stage edits to supported text entries even when the entry exists on only one side. |
+| Structural comparison | CRC-based added, removed, changed, metadata-only, and identical states with aligned left/right trees and filters by name and status. Left is the old side: `+` marks entries only on the right, `−` entries only on the left. Drop exactly two sources together to open a Compare pair, and stage edits to supported text entries even when the entry exists on only one side. |
 | View source tabs | Drop multiple sources into **View** to open them as independent source tabs; use **Expand all folders** and **Collapse all folders** in Files to navigate each source quickly. |
 | Free-text inputs | Paste or type drafts, drop one or two UTF-8 text files into the left/right drafts, and use **Clear drafts** to start over without clearing temporary result history. |
 | Java decompilation | Read-only Java through Vineflower, CFR, JD-Core, or JD-Core v0, with ASM Textifier bytecode as a separate view. |
@@ -141,7 +141,8 @@ can install it manually.
 
 1. Choose **Compare**.
 2. Open the left and right sources.
-3. Filter the file tree by differences and select an entry.
+3. Filter the file tree by name or status and select an entry; step through the
+   rest with **Previous file** and **Next file**.
 4. Use **All** to inspect full content or **Differences** to focus on changed
    blocks with nearby context; expand a collapsed region when you need it.
 5. Inspect the diff, then stage an entry, text hunk, or supported one-sided
@@ -177,11 +178,13 @@ shortcuts.
 | Open right file | `Cmd/Ctrl+Shift+O` |
 | Open right directory | `Cmd/Ctrl+Alt+Shift+O` |
 | Search | `Cmd/Ctrl+F` |
+| Command palette | `Cmd/Ctrl+K` |
 | Save staged target | `Cmd/Ctrl+S` |
 | Preferences | `Cmd/Ctrl+,` |
 | Keyboard shortcuts | `Cmd/Ctrl+/` |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Close active tab | `Cmd/Ctrl+W` |
+| Next / previous file | `Cmd/Ctrl+Shift+]` / `Cmd/Ctrl+Shift+[` |
 | Copy entry to left / right | `Alt+[` / `Alt+]` |
 
 The complete shortcut reference is available inside LCDiff.

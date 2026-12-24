@@ -1,9 +1,7 @@
-import { Binary, ChevronsDown, ChevronsUp, Code, FileDiff, ListTree, X } from "lucide-react";
+import { Binary, Code, FileDiff, ListTree, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { Mode, PairStatus, TreeFilter, ViewMode } from "@/lib/types";
+import type { Mode, PairStatus, ViewMode } from "@/lib/types";
 import { statusPresentation } from "@/lib/status";
-
-const noopFilterChange = () => undefined;
 
 function basename(path: string) {
   const clean = path.endsWith("/") ? path.slice(0, -1) : path;
@@ -21,16 +19,12 @@ export interface WorkspaceTabsProps {
   activeId: "files" | string;
   mode: Mode;
   tabs: WorkspaceTabDescriptor[];
-  treeFilter?: TreeFilter;
   viewMode: ViewMode;
   canShowSource: boolean;
   canShowBytecode: boolean;
   onSelectFiles: () => void;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
-  onFilterChange?: (filter: TreeFilter) => void;
-  onExpandTree?: () => void;
-  onCollapseTree?: () => void;
   onShowSource: () => void;
   onShowBytecode: () => void;
 }
@@ -40,16 +34,12 @@ export function WorkspaceTabs({
   activeId,
   mode,
   tabs,
-  treeFilter = "diff",
   viewMode,
   canShowSource,
   canShowBytecode,
   onSelectFiles,
   onSelectTab,
   onCloseTab,
-  onFilterChange = noopFilterChange,
-  onExpandTree = noopFilterChange,
-  onCollapseTree = noopFilterChange,
   onShowSource,
   onShowBytecode,
 }: WorkspaceTabsProps) {
@@ -67,35 +57,6 @@ export function WorkspaceTabs({
           {fileCount > 0 && <span className="workspace-tab-count">{fileCount}</span>}
         </button>
       </div>
-      {mode === "compare" && (
-        <div className="workspace-tree-filter" role="group" aria-label="Tree filter">
-            {([
-              ["all", "All"],
-              ["diff", "Differences"],
-              ["same", "Identical"],
-            ] as const).map(([value, label]) => (
-              <Button
-                key={value}
-                variant={treeFilter === value ? "secondary" : "ghost"}
-                size="sm"
-                aria-pressed={treeFilter === value}
-                onClick={() => onFilterChange(value)}
-              >
-                {label}
-              </Button>
-            ))}
-        </div>
-      )}
-      {mode !== "text" && (
-        <div className="workspace-tree-actions" role="group" aria-label="Tree expansion">
-          <Button variant="ghost" size="icon-sm" aria-label="Expand all folders" onClick={onExpandTree}>
-            <ChevronsDown />
-          </Button>
-          <Button variant="ghost" size="icon-sm" aria-label="Collapse all folders" onClick={onCollapseTree}>
-            <ChevronsUp />
-          </Button>
-        </div>
-      )}
       <div className="workspace-tabs-scroll" role="tablist" aria-label="Open diff tabs">
         {tabs.map((tab) => {
           return (

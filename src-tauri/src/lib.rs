@@ -422,9 +422,9 @@ mod tests {
         for (group, expected_count) in [
             ("File", 6),
             ("Edit", 1),
-            ("Search", 2),
+            ("Search", 3),
             ("View", 1),
-            ("Workspace", 4),
+            ("Workspace", 6),
             ("Merge", 6),
             ("Help", 1),
         ] {

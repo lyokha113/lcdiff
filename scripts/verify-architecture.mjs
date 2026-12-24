@@ -60,6 +60,7 @@ const sharedUiPrimitivePaths = new Set([
   'src/components/ui/checkbox.tsx',
   'src/components/ui/context-menu.tsx',
   'src/components/ui/dialog.tsx',
+  'src/components/ui/frame.tsx',
   'src/components/ui/input.tsx',
   'src/components/ui/popover.tsx',
   'src/components/ui/select.tsx',
