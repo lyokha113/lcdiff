@@ -766,7 +766,9 @@ try {
             rawJson: {},
           };
         }
-        if (cmd === "plugin:updater|download_and_install") return undefined;
+        if (cmd === "plugin:app|bundle_type") return "app";
+        if (cmd === "plugin:updater|download") return 2;
+        if (cmd === "plugin:updater|install") return undefined;
         if (cmd === "plugin:opener|open_url") {
           window.__LCDIFF_RENDER_OPENED_UPDATE_URL__ = args.url;
           return undefined;
@@ -870,6 +872,9 @@ try {
         if (cmd === "search_view_source") return [{ entryPath: "readme.txt", kind: "path" }];
         if (cmd === "compute_diff") {
           return opened.left && opened.right ? { pairs } : { pairs: [] };
+        }
+        if (cmd === "find_rebuilt_entries") {
+          return opened.left && opened.right ? ["com/example/Meta.class"] : [];
         }
         if (cmd === "read_entry") {
           if (args.entryPath === "assets/blob.bin") {
@@ -1176,7 +1181,7 @@ try {
   await mockedPage.getByText("Clear results", { exact: true }).waitFor({ timeout: 5_000 });
   await mockedPage.getByRole("button", { name: "Clear results" }).click();
 
-  // Metadata-only detection: identical decompiled source -> differentMetadataOnly badge.
+  // Metadata-only detection: the backend verdict -> differentMetadataOnly badge.
   await showFilesTab();
   await expandVisibleTree();
   const metadataRow = mockedPage.locator(".tree-file", { hasText: "Meta.class" });

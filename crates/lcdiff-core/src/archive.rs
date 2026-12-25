@@ -1,19 +1,25 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
 use crc32fast::Hasher;
 use serde::Serialize;
-use zip::{ZipArchive, result::ZipError};
+use zip::{CompressionMethod, ZipArchive, read::ZipFile, result::ZipError};
 
 use crate::{
     EntryKind, Error, Result, detect::detect_entry_kind, normalize_archive_entry_path,
     validate_path,
 };
+
+/// Most bytes one ZIP entry may unpack to. The size in the header is only a
+/// claim, and a few kilobytes can unpack to gigabytes.
+pub(crate) const MAX_ENTRY_SIZE: u64 = 1024 * 1024 * 1024;
+const MAX_MANIFEST_SIZE: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,8 +53,10 @@ pub struct Archive {
     path: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
-    entries: BTreeMap<String, ArchiveEntry>,
-    source_paths: BTreeMap<String, String>,
+    // Shared, because every staged copy keeps a snapshot of its source.
+    entries: Arc<BTreeMap<String, ArchiveEntry>>,
+    source_paths: Arc<BTreeMap<String, String>>,
+    skipped_links: Arc<Vec<String>>,
     metadata: ArchiveMetadata,
 }
 
@@ -75,16 +83,17 @@ impl Archive {
         let mut local_headers = File::open(&path)?;
         let mut entries = BTreeMap::new();
         let mut source_paths = BTreeMap::new();
-        let mut has_signature_file = false;
-        let mut has_signature_block = false;
-        let mut has_manifest_digest = false;
+        let signed = zip_is_signed(&mut zip);
         let mut multi_release = false;
         let mut zip64 = zip.zip64_comment().is_some();
         for index in 0..zip.len() {
-            let mut item = zip
+            let item = zip
                 .by_index(index)
                 .map_err(|error| map_zip_entry_error(error, format!("entry #{index}")))?;
             let source_path = item.name().to_owned();
+            if is_archive_root(&source_path) {
+                continue;
+            }
             let normalized = normalize_archive_entry_path(&source_path)?;
             if source_paths
                 .insert(normalized.clone(), source_path)
@@ -95,24 +104,15 @@ impl Archive {
             if item.encrypted() {
                 return Err(Error::EncryptedEntry(normalized));
             }
-            let upper = normalized.to_ascii_uppercase();
-            has_signature_file |= upper.starts_with("META-INF/") && upper.ends_with(".SF");
-            has_signature_block |= upper.starts_with("META-INF/")
-                && (upper.ends_with(".RSA") || upper.ends_with(".DSA") || upper.ends_with(".EC"));
-            multi_release |= upper.starts_with("META-INF/VERSIONS/");
+            multi_release |= normalized
+                .to_ascii_uppercase()
+                .starts_with("META-INF/VERSIONS/");
             zip64 |= item.size() > u32::MAX.into()
                 || item.compressed_size() > u32::MAX.into()
                 || local_header_uses_zip64(&mut local_headers, item.header_start())?;
-            if upper == "META-INF/MANIFEST.MF" {
-                let mut manifest = String::new();
-                item.read_to_string(&mut manifest).ok();
-                has_manifest_digest |= manifest
-                    .lines()
-                    .any(|line| line.to_ascii_lowercase().contains("-digest:"));
-            }
             let entry = ArchiveEntry {
                 path: normalized.clone(),
-                kind: detect_entry_kind(&normalized, item.is_dir()),
+                kind: detect_entry_kind(&normalized, is_empty_directory(&item)),
                 uncompressed_size: item.size(),
                 compressed_size: item.compressed_size(),
                 crc32: item.crc32(),
@@ -123,11 +123,12 @@ impl Archive {
             path,
             size: file_metadata.len(),
             modified: file_metadata.modified().ok(),
-            entries,
-            source_paths,
+            entries: Arc::new(entries),
+            source_paths: Arc::new(source_paths),
+            skipped_links: Arc::default(),
             metadata: ArchiveMetadata {
                 source_kind: ArchiveSourceKind::Archive,
-                signed: has_signature_file && has_signature_block && has_manifest_digest,
+                signed,
                 multi_release,
                 zip64,
             },
@@ -158,8 +159,9 @@ impl Archive {
             path,
             size: file_metadata.len(),
             modified: file_metadata.modified().ok(),
-            entries,
-            source_paths,
+            entries: Arc::new(entries),
+            source_paths: Arc::new(source_paths),
+            skipped_links: Arc::default(),
             metadata: ArchiveMetadata {
                 source_kind: ArchiveSourceKind::File,
                 signed: false,
@@ -173,13 +175,21 @@ impl Archive {
         let fingerprint = directory_fingerprint(&path)?;
         let mut entries = BTreeMap::new();
         let mut source_paths = BTreeMap::new();
-        index_directory(&path, &path, &mut entries, &mut source_paths)?;
+        let mut skipped_links = Vec::new();
+        index_directory(
+            &path,
+            &path,
+            &mut entries,
+            &mut source_paths,
+            &mut skipped_links,
+        )?;
         Ok(Self {
             path,
             size: fingerprint.size,
             modified: fingerprint.modified,
-            entries,
-            source_paths,
+            entries: Arc::new(entries),
+            source_paths: Arc::new(source_paths),
+            skipped_links: Arc::new(skipped_links),
             metadata: ArchiveMetadata {
                 source_kind: ArchiveSourceKind::Directory,
                 signed: false,
@@ -209,38 +219,48 @@ impl Archive {
         &self.metadata
     }
 
+    /// The same single file listed under `name`, to compare it with a file that
+    /// is called something else.
+    pub fn listed_as(mut self, name: &str) -> Self {
+        if self.metadata.source_kind == ArchiveSourceKind::File
+            && let Some((old_name, entry)) = self.entries.iter().next()
+        {
+            let source_path = self.source_paths[old_name].clone();
+            let entry = ArchiveEntry {
+                path: name.to_owned(),
+                ..entry.clone()
+            };
+            self.entries = Arc::new(BTreeMap::from([(name.to_owned(), entry)]));
+            self.source_paths = Arc::new(BTreeMap::from([(name.to_owned(), source_path)]));
+        }
+        self
+    }
+
+    /// Symbolic links found in a folder source. They are never followed, so
+    /// whatever they point to is not part of the comparison.
+    pub fn skipped_links(&self) -> &[String] {
+        &self.skipped_links
+    }
+
     pub fn read_entry(&self, path: &str) -> Result<Vec<u8>> {
-        let normalized = normalize_archive_entry_path(path)?;
-        let entry = self
-            .entries
-            .get(&normalized)
-            .ok_or_else(|| Error::EntryNotFound(normalized.clone()))?;
-        if entry.kind == EntryKind::Directory {
-            return Err(Error::CannotCopyDirectory(normalized));
-        }
-        if self.metadata.source_kind == ArchiveSourceKind::Directory {
-            let source_path = self
-                .source_paths
-                .get(&normalized)
-                .ok_or_else(|| Error::EntryNotFound(normalized.clone()))?;
-            return fs::read(self.path.join(source_path)).map_err(Error::from);
-        }
-        if self.metadata.source_kind == ArchiveSourceKind::File {
-            return fs::read(&self.path).map_err(Error::from);
-        }
-        let source_path = self
-            .source_paths
-            .get(&normalized)
-            .ok_or_else(|| Error::EntryNotFound(normalized.clone()))?;
-        let file = File::open(&self.path)?;
-        let mut zip = ZipArchive::new(file)?;
-        let mut entry = zip.by_name(source_path).map_err(|error| match error {
-            ZipError::FileNotFound => Error::EntryNotFound(normalized.clone()),
-            other => map_zip_entry_error(other, normalized.clone()),
-        })?;
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes)?;
+        let mut bytes = Vec::new();
+        self.copy_entry(path, &mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Unpack one entry into `writer`, stopping at `MAX_ENTRY_SIZE`.
+    pub(crate) fn copy_entry(&self, path: &str, writer: &mut impl Write) -> Result<()> {
+        let normalized = normalize_archive_entry_path(path)?;
+        let limited = self.metadata.source_kind == ArchiveSourceKind::Archive;
+        let mut entries = EntryReader::new(self)?;
+        let reader = entries.open(&normalized)?;
+        if !limited {
+            let mut reader = reader;
+            io::copy(&mut reader, writer)?;
+        } else if io::copy(&mut reader.take(MAX_ENTRY_SIZE + 1), writer)? > MAX_ENTRY_SIZE {
+            return Err(Error::EntryTooLarge(normalized));
+        }
+        Ok(())
     }
 
     pub fn changed_on_disk(&self) -> Result<bool> {
@@ -253,6 +273,116 @@ impl Archive {
     }
 }
 
+/// Reads entries one after another without opening the ZIP again for each.
+pub(crate) struct EntryReader<'a> {
+    archive: &'a Archive,
+    zip: Option<ZipArchive<File>>,
+}
+
+impl<'a> EntryReader<'a> {
+    pub(crate) fn new(archive: &'a Archive) -> Result<Self> {
+        let zip = if archive.metadata.source_kind == ArchiveSourceKind::Archive {
+            Some(ZipArchive::new(File::open(&archive.path)?)?)
+        } else {
+            None
+        };
+        Ok(Self { archive, zip })
+    }
+
+    pub(crate) fn open(&mut self, path: &str) -> Result<Box<dyn Read + '_>> {
+        let source_path = self.source_path(path)?;
+        let Some(zip) = &mut self.zip else {
+            let file = if self.archive.metadata.source_kind == ArchiveSourceKind::Directory {
+                self.archive.path.join(source_path)
+            } else {
+                self.archive.path.clone()
+            };
+            return Ok(Box::new(File::open(file)?));
+        };
+        let entry = zip.by_name(source_path).map_err(|error| match error {
+            ZipError::FileNotFound => Error::EntryNotFound(path.to_owned()),
+            other => map_zip_entry_error(other, path.to_owned()),
+        })?;
+        Ok(Box::new(entry))
+    }
+
+    /// The stored bytes with their compression method; `None` outside a ZIP.
+    pub(crate) fn open_raw(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<(CompressionMethod, impl Read + '_)>> {
+        let source_path = self.source_path(path)?;
+        let Some(zip) = &mut self.zip else {
+            return Ok(None);
+        };
+        let Some(index) = zip.index_for_name(source_path) else {
+            return Ok(None);
+        };
+        let entry = zip.by_index_raw(index)?;
+        Ok(Some((entry.compression(), entry)))
+    }
+
+    fn source_path(&self, path: &str) -> Result<&'a str> {
+        let archive = self.archive;
+        match archive.entries.get(path) {
+            None => Err(Error::EntryNotFound(path.to_owned())),
+            Some(entry) if entry.kind == EntryKind::Directory => {
+                Err(Error::CannotCopyDirectory(path.to_owned()))
+            }
+            Some(_) => archive
+                .source_path(path)
+                .ok_or_else(|| Error::EntryNotFound(path.to_owned())),
+        }
+    }
+}
+
+/// The `./` entry that `tar -a -cf x.zip .` writes for the archive itself.
+pub(crate) fn is_archive_root(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('/').all(|part| part.is_empty() || part == ".")
+        && !name.starts_with('/')
+}
+
+/// Java still loads `p/A.class/` when it holds data, so a name is not enough.
+pub(crate) fn is_empty_directory(entry: &ZipFile) -> bool {
+    // An empty deflate stream takes two bytes.
+    entry.is_dir() && entry.size() == 0 && entry.crc32() == 0 && entry.compressed_size() <= 2
+}
+
+pub(crate) fn zip_is_signed<R: Read + Seek>(zip: &mut ZipArchive<R>) -> bool {
+    let mut signature_file = false;
+    let mut signature_block = false;
+    let mut manifests = Vec::new();
+    for (index, name) in zip.file_names().enumerate() {
+        let upper = name.replace('\\', "/").to_ascii_uppercase();
+        if !upper.starts_with("META-INF/") {
+            continue;
+        }
+        signature_file |= upper.ends_with(".SF");
+        signature_block |= [".RSA", ".DSA", ".EC"]
+            .iter()
+            .any(|extension| upper.ends_with(extension));
+        if upper == "META-INF/MANIFEST.MF" {
+            manifests.push(index);
+        }
+    }
+    signature_file
+        && signature_block
+        && manifests.into_iter().any(|index| {
+            let mut manifest = Vec::new();
+            zip.by_index(index).is_ok_and(|entry| {
+                // A bad byte or checksum must not hide the signature.
+                entry
+                    .take(MAX_MANIFEST_SIZE)
+                    .read_to_end(&mut manifest)
+                    .ok();
+                String::from_utf8_lossy(&manifest)
+                    .to_ascii_lowercase()
+                    .contains("-digest:")
+            })
+        })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DirectoryFingerprint {
     size: u64,
@@ -262,7 +392,7 @@ struct DirectoryFingerprint {
 /// Finder rewrites `.DS_Store` just by showing a folder. It is neither a
 /// diffable entry nor part of the on-disk fingerprint, otherwise merely
 /// browsing the folder in Finder blocks the save with "changed since opened".
-fn is_folder_furniture(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_folder_furniture(name: &std::ffi::OsStr) -> bool {
     name == std::ffi::OsStr::new(".DS_Store")
 }
 
@@ -271,6 +401,7 @@ fn index_directory(
     directory: &Path,
     entries: &mut BTreeMap<String, ArchiveEntry>,
     source_paths: &mut BTreeMap<String, String>,
+    skipped_links: &mut Vec<String>,
 ) -> Result<()> {
     let mut children = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
     children.sort_by_key(|entry| entry.file_name());
@@ -280,14 +411,15 @@ fn index_directory(
         }
         let metadata = child.metadata()?;
         let file_type = child.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
         let child_path = child.path();
         let relative = child_path
             .strip_prefix(root)
             .map_err(|error| Error::Io(io::Error::other(error)))?;
         let raw = relative.to_string_lossy().replace('\\', "/");
+        if file_type.is_symlink() {
+            skipped_links.push(raw);
+            continue;
+        }
         if file_type.is_dir() {
             let normalized = normalize_archive_entry_path(&format!("{raw}/"))?;
             entries.insert(
@@ -301,7 +433,7 @@ fn index_directory(
                 },
             );
             source_paths.insert(normalized, raw);
-            index_directory(root, &child_path, entries, source_paths)?;
+            index_directory(root, &child_path, entries, source_paths, skipped_links)?;
         } else if file_type.is_file() {
             let normalized = normalize_archive_entry_path(&raw)?;
             if source_paths.insert(normalized.clone(), raw).is_some() {
@@ -395,10 +527,14 @@ fn path_is_zip(path: &Path) -> Result<bool> {
     if read < 4 {
         return Ok(false);
     }
-    Ok(matches!(
-        &header,
-        b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08"
-    ))
+    if matches!(&header, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08") {
+        return Ok(true);
+    }
+    // An executable JAR starts with a shell script; its ZIP data follows.
+    Ok(
+        detect_entry_kind(&path.to_string_lossy(), false) == EntryKind::Archive
+            && ZipArchive::new(file).is_ok_and(|zip| !zip.is_empty()),
+    )
 }
 
 #[cfg(test)]

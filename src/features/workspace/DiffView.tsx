@@ -1,6 +1,6 @@
 import Editor, { DiffEditor, type DiffOnMount, type OnMount } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
-import { useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { editorFontFamilyForCss, type EffectiveColorPattern, type UiPreferences } from "@/features/preferences/preferences";
@@ -20,6 +20,10 @@ interface DiffViewProps {
   mode: Mode;
   selected?: ComparePair;
   preview: Partial<Record<Side, EntryPreview>>;
+  /** Unsaved text of the shown entry, displayed instead of the bytes on disk. */
+  drafts?: Partial<Record<Side, string>>;
+  /** A save is running: what is typed now could not be staged. */
+  saving?: boolean;
   preferences: UiPreferences;
   effectiveColorPattern: EffectiveColorPattern;
   ignoreTrimWhitespace: boolean;
@@ -70,7 +74,7 @@ const emptyDiffNavigator: DiffNavigatorProps = {
 };
 
 export function DiffView({
-  mode, selected, preview, preferences, effectiveColorPattern, ignoreTrimWhitespace,
+  mode, selected, preview, drafts = {}, saving = false, preferences, effectiveColorPattern, ignoreTrimWhitespace,
   contentFilter, onContentFilterChange,
   onCopy, onEditorMount, onDiffMount,
   editable, editValue, onEditChange, onEditBlur,
@@ -86,6 +90,38 @@ export function DiffView({
   const onDiffEditEitherRef = useRef(onDiffEditEither);
   editableSidesRef.current = diffEditableSides;
   onDiffEditEitherRef.current = onDiffEditEither;
+
+  // What the panes load, fixed until another entry or preview is shown: typing
+  // changes the drafts, and feeding that back would reset the cursor on each key.
+  const loadedText = useMemo(
+    () => {
+      const textOf = (side: Side) =>
+        preview[side] ? drafts[side] ?? preview[side].content : "";
+      return { left: textOf("left"), right: textOf("right"), single: editable ? editValue : textOf("left") };
+    },
+    [mode, selected?.path, preview.left, preview.right],
+  );
+  const loadedTextRef = useRef(loadedText);
+  loadedTextRef.current = loadedText;
+  const diffEditorRef = useRef<editor.IStandaloneDiffEditor | undefined>(undefined);
+  const viewEditorRef = useRef<editor.IStandaloneCodeEditor | undefined>(undefined);
+  // The wrapper swaps text with an ordinary edit, which would look like typing. Layout
+  // effects run before its effects and ours run after them, so ignore edits in between.
+  const loadingRef = useRef(false);
+  const loadPanes = () => {
+    const { left, right, single } = loadedTextRef.current;
+    diffEditorRef.current?.getOriginalEditor().setValue(left);
+    diffEditorRef.current?.getModifiedEditor().setValue(right);
+    viewEditorRef.current?.setValue(single);
+  };
+  useLayoutEffect(() => {
+    loadingRef.current = true;
+  }, [loadedText]);
+  useEffect(() => {
+    // setValue also takes over the line endings and drops the other entry's undo steps.
+    loadPanes();
+    loadingRef.current = false;
+  }, [loadedText]);
 
   const monacoTheme = effectiveColorPattern === "light" ? "lcdiff-light" : "lcdiff-dark";
   const editorFontFamily = editorFontFamilyForCss(preferences.editor.fontFamily);
@@ -157,7 +193,9 @@ export function DiffView({
             Move hunk {arrow}
           </Button>
         </TooltipTrigger>
-        <TooltipContent><p>Move the change at the cursor into the {target} pane and remove it from the {source}</p></TooltipContent>
+        <TooltipContent><p>{fileMerge
+          ? `Move the change at the cursor into the ${target} pane and remove it from the ${source}`
+          : `Copy the change at the cursor into the ${target} pane`}</p></TooltipContent>
       </Tooltip>
     );
   };
@@ -287,13 +325,13 @@ export function DiffView({
             keepCurrentOriginalModel
             keepCurrentModifiedModel
             language={preview.left?.language ?? preview.right?.language ?? "plaintext"}
-            original={preview.left?.content ?? ""}
-            modified={preview.right?.content ?? ""}
+            original={loadedText.left}
+            modified={loadedText.right}
             theme={monacoTheme}
             options={{
               ...editorOptions,
-              originalEditable: diffEditableSides.left,
-              readOnly: !diffEditableSides.right,
+              originalEditable: diffEditableSides.left && !saving,
+              readOnly: !diffEditableSides.right || saving,
               renderMarginRevertIcon: hunkMerge,
               renderSideBySide: true,
               useInlineViewWhenSpaceIsLimited: false,
@@ -304,20 +342,27 @@ export function DiffView({
                   : { enabled: false },
             }}
             onMount={(editor, monaco) => {
+              // The kept models can still hold the text of an earlier comparison.
+              diffEditorRef.current = editor;
+              loadPanes();
               onDiffMount(editor, monaco);
               const orig = editor.getOriginalEditor();
               const mod = editor.getModifiedEditor();
               const d1 = orig.onDidChangeModelContent((event) => {
-                if (!event.isFlush && editableSidesRef.current.left) {
+                if (!loadingRef.current && !event.isFlush && editableSidesRef.current.left) {
                   onDiffEditEitherRef.current("left", orig.getValue());
                 }
               });
               const d2 = mod.onDidChangeModelContent((event) => {
-                if (!event.isFlush && editableSidesRef.current.right) {
+                if (!loadingRef.current && !event.isFlush && editableSidesRef.current.right) {
                   onDiffEditEitherRef.current("right", mod.getValue());
                 }
               });
-              editor.onDidDispose(() => { d1.dispose(); d2.dispose(); });
+              editor.onDidDispose(() => {
+                d1.dispose();
+                d2.dispose();
+                if (diffEditorRef.current === editor) diffEditorRef.current = undefined;
+              });
             }}
           />
         ) : (
@@ -326,12 +371,16 @@ export function DiffView({
             language={preview.left?.language ?? "plaintext"}
             value={editable ? editValue : (preview.left?.content ?? "")}
             theme={monacoTheme}
-            options={{ ...editorOptions, readOnly: !editable }}
+            options={{ ...editorOptions, readOnly: !editable || saving }}
             onChange={(value, event) => {
               if (!editable || event.isFlush) return;
               onEditChange(value);
             }}
             onMount={(editor, monaco) => {
+              viewEditorRef.current = editor;
+              editor.onDidDispose(() => {
+                if (viewEditorRef.current === editor) viewEditorRef.current = undefined;
+              });
               onEditorMount(editor, monaco);
               editor.onDidBlurEditorText(() => editable && onEditBlur(editor.getValue()));
             }}

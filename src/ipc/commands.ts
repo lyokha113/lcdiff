@@ -6,6 +6,7 @@ import type {
   CompareSourcesResult,
   Engine,
   EntryPreview,
+  OsOpenPathsPayload,
   PlatformHints,
   SearchHit,
   SearchOptions,
@@ -81,6 +82,10 @@ export function computeDiff(): Promise<ArchiveDiff> {
 
 export function computeNestedDiff(nestedPath: string): Promise<ArchiveDiff> {
   return invoke("compute_nested_diff", { nestedPath });
+}
+
+export function findRebuiltEntries(nestedPath: string | null): Promise<string[]> {
+  return invoke("find_rebuilt_entries", { nestedPath });
 }
 
 export function openViewSource(path: string): Promise<ViewSourceSummary> {
@@ -198,6 +203,6 @@ export function prefetchSiblings(side: Side, entryPath: string): Promise<void> {
   return invoke("prefetch_siblings", { side, entryPath });
 }
 
-export function pendingOpenPaths(): Promise<string[]> {
+export function pendingOpenPaths(): Promise<OsOpenPathsPayload> {
   return invoke("pending_open_paths");
 }

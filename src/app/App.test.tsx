@@ -177,6 +177,8 @@ const defaultInvoke = async (cmd: string, args?: Record<string, unknown>): Promi
         dropHint: null as string | null,
       };
     case "pending_open_paths":
+      return { paths: [], focus: null };
+    case "find_rebuilt_entries":
       return [];
     case "list_system_fonts":
       return [
@@ -1980,6 +1982,70 @@ describe("App file-merge wiring", () => {
     expect(screen.getByRole("main", { name: "Source workspace" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "File/Folder" })).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Right File/Folder" })).not.toBeInTheDocument();
+  });
+
+  it("opens two paths from the shell in Compare and selects the focused class", async () => {
+    const pair = (path: string) => ({
+      path,
+      status: "different" as const,
+      left: { path, kind: entryKind(path) },
+      right: { path, kind: entryKind(path) },
+    });
+    (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "pending_open_paths") {
+        return { paths: ["/tmp/old.jar", "/tmp/new.jar"], focus: "com.x.Foo" };
+      }
+      if (cmd === "open_compare_sources") {
+        return {
+          left: fileSummary("left", args?.leftPath as string),
+          right: fileSummary("right", args?.rightPath as string),
+          diff: { pairs: [pair("com/x/Bar.class"), pair("com/x/Foo.class")] },
+        };
+      }
+      return defaultInvoke(cmd, args);
+    });
+    render(<App />);
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_compare_sources", {
+      leftPath: "/tmp/old.jar",
+      rightPath: "/tmp/new.jar",
+    }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("read_entry", {
+      side: "right",
+      entryPath: "com/x/Foo.class",
+    }));
+    expect(await screen.findByRole("tab", { name: /Foo\.class/ })).toHaveAttribute("aria-selected", "true");
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "open_view_source")).toBe(false);
+  });
+
+  it("marks classes that were only built again without opening them", async () => {
+    const pair = (path: string) => ({
+      path,
+      status: "different" as const,
+      left: { path, kind: entryKind(path) },
+      right: { path, kind: entryKind(path) },
+    });
+    (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "open_compare_sources") {
+        return {
+          left: fileSummary("left", args?.leftPath as string),
+          right: fileSummary("right", args?.rightPath as string),
+          diff: { pairs: [pair("Changed.class"), pair("Rebuilt.class")] },
+        };
+      }
+      if (cmd === "find_rebuilt_entries") return ["Rebuilt.class"];
+      return defaultInvoke(cmd, args);
+    });
+    render(<App />);
+    await waitFor(() => expect(osOpenPathsHandler).toBeDefined());
+    act(() => osOpenPathsHandler?.({ payload: { paths: ["/tmp/old.jar", "/tmp/new.jar"] } }));
+
+    await waitFor(() => expect(document.querySelectorAll(".status-chip.status-meta")).not.toHaveLength(0));
+    expect(document.querySelectorAll(".status-chip.status-different")).not.toHaveLength(0);
+    expect(invoke).toHaveBeenCalledWith("find_rebuilt_entries", { nestedPath: null });
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "read_entry")).toBe(false);
   });
 
   it("preserves the Compare workspace when an OS-open activates View", async () => {
@@ -4048,6 +4114,8 @@ describe("App file-merge wiring", () => {
       },
     ];
     await driveIntoFileCompare(user);
+    setOriginal.mockClear();
+    setModified.mockClear();
 
     await user.click(screen.getByLabelText("Move hunk into right"));
 
@@ -5017,5 +5085,344 @@ describe("App file-merge wiring", () => {
     });
 
     await waitFor(() => expect(destroyWindow).toHaveBeenCalledOnce());
+  });
+
+  // Two archives with the given entries; both sides show `content(side, path)`.
+  function installArchivePair(
+    paths: string[],
+    content: (side: string, path: string) => string,
+    overrides: (cmd: string, args?: Record<string, unknown>) => unknown = () => undefined,
+  ) {
+    summarySourceKind = "archive";
+    invoke.mockImplementation(async (cmd, args) => {
+      const override = overrides(cmd, args);
+      if (override !== undefined) return override;
+      if (cmd === "compute_diff") {
+        return {
+          pairs: paths.map((path) => {
+            const entry = { ...FILE_ENTRY, path, kind: entryKind(path) };
+            return { path, status: "different" as const, left: entry, right: entry };
+          }),
+        };
+      }
+      if (cmd === "read_entry") {
+        const path = args?.entryPath as string;
+        return { path, kind: entryKind(path), language: "plaintext", details: null, content: content(args?.side as string, path) };
+      }
+      return defaultInvoke(cmd, args);
+    });
+  }
+
+  async function openArchivePair(user: ReturnType<typeof userEvent.setup>, firstPath: string) {
+    await openCompareWorkspace(user);
+    await clickBrowseFileForSide(user, "left");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_archive", expect.objectContaining({ side: "left" })));
+    await clickBrowseFileForSide(user, "right");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_archive", expect.objectContaining({ side: "right" })));
+    await clickTreeFile(user, firstPath);
+    await waitFor(() => expect(diffModelChangeHandlers.right).toBeDefined());
+  }
+
+  async function clickTreeFile(user: ReturnType<typeof userEvent.setup>, path: string) {
+    const row = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>(`button.tree-row[data-path="${path}"]`);
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    await user.click(row);
+  }
+
+  async function typeInDiff(side: "left" | "right", text: string) {
+    buffers[side] = text;
+    await act(async () => {
+      diffModelChangeHandlers[side]?.({ isFlush: false });
+      await Promise.resolve();
+    });
+  }
+
+  const stageWrites = () => invoke.mock.calls.filter(([cmd]) => cmd === "stage_write").map(([, args]) => args);
+
+  // Monaco reports an empty side as `start` = the line before the gap, `end` = 0.
+  it.each([
+    { at: 0, line: 1, left: "one\ntwo", right: "NEW\none\ntwo", moved: "NEW\none\ntwo" },
+    { at: 1, line: 2, left: "one\ntwo", right: "one\nNEW\ntwo", moved: "one\nNEW\ntwo" },
+    { at: 2, line: 3, left: "one\ntwo", right: "one\ntwo\nNEW", moved: "one\ntwo\nNEW" },
+  ])("inserts a moved hunk after line $at of the side that lacks it", async ({ at, line, left, right, moved }) => {
+    const user = userEvent.setup();
+    lineChanges = [{
+      originalStartLineNumber: at,
+      originalEndLineNumber: 0,
+      modifiedStartLineNumber: line,
+      modifiedEndLineNumber: line,
+    }];
+    installArchivePair(["a.txt"], (side) => (side === "left" ? left : right));
+    await openArchivePair(user, "a.txt");
+
+    await user.click(screen.getByLabelText("Move hunk into left"));
+
+    await waitFor(() => expect(stageWrites()[0]).toEqual({ side: "left", entryPath: "a.txt", content: moved }));
+  });
+
+  it("copies a hunk between archives without staging the source side", async () => {
+    const user = userEvent.setup();
+    installArchivePair(["a.txt"], (side) => (side === "left" ? LEFT_TEXT : RIGHT_TEXT));
+    await openArchivePair(user, "a.txt");
+
+    await user.click(screen.getByLabelText("Move hunk into left"));
+
+    await waitFor(() => expect(screen.getByText("1 pending")).toBeInTheDocument());
+    expect(stageWrites()).toEqual([{ side: "left", entryPath: "a.txt", content: RIGHT_TEXT }]);
+    expect(buffers.right).toBe(RIGHT_TEXT);
+  });
+
+  it("moves the hunk at the cursor of the left pane", async () => {
+    const user = userEvent.setup();
+    // The fake cursor is on line 2 of both panes: change 1 on the left, change 2 on the right.
+    lineChanges = [
+      { originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 1, modifiedEndLineNumber: 1 },
+      { originalStartLineNumber: 4, originalEndLineNumber: 4, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 },
+    ];
+    installArchivePair(["a.txt"], (side) => (side === "left" ? "l1\nl2\nl3\nl4\n" : "r1\nr2\nr3\n"));
+    await openArchivePair(user, "a.txt");
+    act(() => focusOriginalEditor?.());
+
+    await user.click(screen.getByLabelText("Move hunk into left"));
+
+    await waitFor(() => expect(stageWrites()[0]).toEqual(
+      { side: "left", entryPath: "a.txt", content: "l1\nr1\nl3\nl4\n" },
+    ));
+  });
+
+  it("shows the unsaved Compare text again after switching entries", async () => {
+    const user = userEvent.setup();
+    installArchivePair(["a.txt", "b.txt"], (side, path) => `${path} on ${side}\n`);
+    await openArchivePair(user, "a.txt");
+    await typeInDiff("right", "edited a\n");
+    await waitFor(() => expect(screen.getByText("1 pending")).toBeInTheDocument());
+
+    await clickTreeFile(user, "b.txt");
+    await waitFor(() => expect(diffEditorProps.modified).toBe("b.txt on right\n"));
+    await clickTreeFile(user, "a.txt");
+
+    await waitFor(() => expect(diffEditorProps.modified).toBe("edited a\n"));
+    expect(buffers.right).toBe("edited a\n");
+    expect(diffEditorProps.original).toBe("a.txt on left\n");
+    expect(screen.getByText("1 pending")).toBeInTheDocument();
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "unstage")).toBe(false);
+  });
+
+  it("shows the unsaved View text again after switching entries", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar");
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await clickTreeFile(user, "alpha.json");
+    fireEvent.change(await screen.findByTestId("editor"), { target: { value: "edited alpha" } });
+    await waitFor(() => expect(screen.getByText("1 pending")).toBeInTheDocument());
+
+    await clickTreeFile(user, "alpha-two.json");
+    await waitFor(() => expect(viewEditorProps.value).toBe("view:/tmp/alpha.jar:alpha-two.json"));
+    await clickTreeFile(user, "alpha.json");
+
+    await waitFor(() => expect(viewEditorProps.value).toBe("edited alpha"));
+  });
+
+  it("keeps the next View source on screen after Save and continue", async () => {
+    const user = userEvent.setup();
+    chooseFile.mockResolvedValueOnce("/tmp/alpha.jar").mockResolvedValueOnce("/tmp/beta.jar");
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Open View mode" }));
+    await browseViewSource(user);
+    await screen.findByText("alpha.json");
+    await browseViewSource(user);
+    await clickTreeFile(user, "beta.json");
+    await waitFor(() => expect(viewEditorProps.value).toBe("view:/tmp/beta.jar:beta.json"));
+    await user.click(screen.getByRole("tab", { name: /alpha\.jar/ }));
+    await clickTreeFile(user, "alpha.json");
+    fireEvent.change(await screen.findByTestId("editor"), { target: { value: "edited alpha" } });
+    await waitFor(() => expect(screen.getByText("1 pending")).toBeInTheDocument());
+    // The saved source reloads slowly, after the other one is already on screen.
+    const reload = deferred<void>();
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "compute_view_nested_entries") await reload.promise;
+      return defaultInvoke(cmd, args);
+    });
+
+    await user.click(screen.getByRole("tab", { name: /beta\.jar/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    await user.click(within(dialog).getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(viewEditorProps.value).toBe("view:/tmp/beta.jar:beta.json"));
+    await act(async () => {
+      reload.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(viewEditorProps.value).toBe("view:/tmp/beta.jar:beta.json");
+    invoke.mockClear();
+    fireEvent.change(await screen.findByTestId("editor"), { target: { value: "edited beta" } });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("stage_view_write", {
+      sourceId: "view:/tmp/beta.jar",
+      entryPath: "beta.json",
+      content: "edited beta",
+    }));
+  });
+
+  it("locks the editors while a save runs so no edit is lost", async () => {
+    const user = userEvent.setup();
+    const commit = deferred<unknown>();
+    installArchivePair(["a.txt"], (side) => `a on ${side}\n`, (cmd) => (cmd === "commit_merge" ? commit.promise : undefined));
+    await openArchivePair(user, "a.txt");
+    await typeInDiff("right", "first\n");
+    await user.click(await screen.findByLabelText("Save to archive (1)"));
+    await waitFor(() => expect(diffEditorProps.options?.readOnly).toBe(true));
+
+    await typeInDiff("right", "typed too late\n");
+    expect(stageWrites()).toEqual([{ side: "right", entryPath: "a.txt", content: "first\n" }]);
+
+    await act(async () => commit.resolve(await defaultInvoke("commit_merge")));
+    await waitFor(() => expect(screen.getByLabelText("Save to archive (0)")).toBeDisabled());
+    await clickTreeFile(user, "a.txt");
+    await waitFor(() => expect(diffEditorProps.options?.readOnly).toBe(false));
+  });
+
+  it("asks for the signed-save confirmation that only the backend knows is needed", async () => {
+    const user = userEvent.setup();
+    const confirmations: unknown[] = [];
+    installArchivePair(["a.txt"], (side) => `a on ${side}\n`, (cmd, args) => {
+      if (cmd !== "commit_merge") return undefined;
+      confirmations.push(args?.confirmSigned);
+      return args?.confirmSigned
+        ? undefined
+        : Promise.reject("signed archive confirmation is required before save");
+    });
+    await openArchivePair(user, "a.txt");
+    await typeInDiff("right", "first\n");
+    await user.click(await screen.findByLabelText("Save to archive (1)"));
+
+    const dialog = await screen.findByRole("dialog", { name: "Signed JAR warning" });
+    await user.click(within(dialog).getByRole("checkbox"));
+    await user.click(within(dialog).getByRole("button", { name: "Save anyway" }));
+    await waitFor(() => expect(screen.getByLabelText("Save to archive (0)")).toBeDisabled());
+
+    // "Do not ask again" covers this case too.
+    await clickTreeFile(user, "a.txt");
+    await waitFor(() => expect(diffModelChangeHandlers.right).toBeDefined());
+    await typeInDiff("right", "second\n");
+    await user.click(await screen.findByLabelText("Save to archive (1)"));
+    await waitFor(() => expect(confirmations).toEqual([false, true, true]));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("refuses a single file from the OS while Compare has unsaved changes", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    await user.click(screen.getByLabelText("Take all into right"));
+    await waitFor(() => expect(screen.getByText("1 pending")).toBeInTheDocument());
+
+    act(() => osOpenPathsHandler?.({ payload: { paths: ["/tmp/from-finder.jar"] } }));
+
+    expect(await screen.findByText("Save or clear unsaved changes before opening another View source.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Change right source")).toBeInTheDocument();
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "open_view_source")).toBe(false);
+  });
+
+  it("drops the nested entries of a comparison that was replaced meanwhile", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const user = userEvent.setup();
+    const oldNested = deferred<unknown>();
+    const archiveEntry = { ...FILE_ENTRY, path: "in.jar", kind: "archive" as const };
+    const archivePair = { path: "in.jar", status: "different" as const, left: archiveEntry, right: archiveEntry };
+    let nestedCalls = 0;
+    installArchivePair([], () => "", (cmd) => {
+      if (cmd === "compute_diff") return { pairs: [archivePair] };
+      if (cmd === "open_compare_sources") {
+        return { left: fileSummary("left", "/n1.jar"), right: fileSummary("right", "/n2.jar"), diff: { pairs: [archivePair] } };
+      }
+      if (cmd !== "compute_nested_diff") return undefined;
+      nestedCalls += 1;
+      return nestedCalls === 1 ? oldNested.promise : { pairs: [] };
+    });
+    await openCompareWorkspace(user);
+    await clickBrowseFileForSide(user, "left");
+    await clickBrowseFileForSide(user, "right");
+    await clickTreeFile(user, "in.jar");
+    await waitFor(() => expect(nestedCalls).toBe(1));
+
+    act(() => osOpenPathsHandler?.({ payload: { paths: ["/n1.jar", "/n2.jar"] } }));
+    expect(await screen.findByText("Opened /n1.jar and /n2.jar")).toBeInTheDocument();
+    await act(async () => oldNested.resolve({ pairs: [{ ...onePairDiff.pairs[0], path: "old-only.txt" }] }));
+    expect(invoke).not.toHaveBeenCalledWith("find_rebuilt_entries", { nestedPath: "in.jar" });
+    await clickTreeFile(user, "in.jar");
+
+    await waitFor(() => expect(nestedCalls).toBe(2));
+    expect(screen.queryByText("old-only.txt")).not.toBeInTheDocument();
+  });
+
+  it("finishes a source open while a later one still waits for confirmation", async () => {
+    const user = userEvent.setup();
+    await driveIntoFileCompare(user);
+    const opening = deferred<unknown>();
+    invoke.mockImplementation(async (cmd, args) => (cmd === "open_archive" ? opening.promise : defaultInvoke(cmd, args)));
+    chooseFile.mockResolvedValueOnce("/tmp/first.json").mockResolvedValueOnce("/tmp/second.json");
+    await clickBrowseFileForSide(user, "left");
+    await user.click(await screen.findByRole("button", { name: "Open anyway" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_archive", { path: "/tmp/first.json", side: "left" }));
+
+    await clickBrowseFileForSide(user, "left");
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    await act(async () => opening.resolve(fileSummary("left", "/tmp/first.json")));
+
+    // The backend now has first.json, so the window must show it.
+    expect(await screen.findByText("Opened /tmp/first.json")).toBeInTheDocument();
+  });
+
+  it("keeps a class with equal decompiled text as modified", async () => {
+    const user = userEvent.setup();
+    installArchivePair(["A.class"], () => "class A {}\n");
+    await openArchivePair(user, "A.class");
+    await waitFor(() => expect(diffEditorProps.modified).toBe("class A {}\n"));
+
+    expect(document.querySelector('button.tree-row[data-path="A.class"]')).toHaveClass("different");
+  });
+
+  it("asks before an update restart drops unsaved changes", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const user = userEvent.setup();
+    updateClientMocks.state.current = {
+      ...updateClientMocks.state.current,
+      status: "readyToRestart",
+      message: "Update downloaded. Restart to finish.",
+    } as AppUpdateState;
+    await driveIntoFileCompare(user);
+    await user.click(screen.getByLabelText("Take all into right"));
+    await waitFor(() => expect(screen.getByText("1 pending")).toBeInTheDocument());
+
+    chooseConfirm.mockResolvedValueOnce(false);
+    await user.click(screen.getByRole("button", { name: "Restart" }));
+    await waitFor(() => expect(chooseConfirm).toHaveBeenCalledWith(
+      "Discard unsaved changes and update LCDiff?",
+      expect.anything(),
+    ));
+    expect(updateClientMocks.restartToApplyUpdate).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Restart" }));
+    await waitFor(() => expect(updateClientMocks.restartToApplyUpdate).toHaveBeenCalledOnce());
+  });
+
+  it("refuses an update restart while a temporary target exists", async () => {
+    const user = userEvent.setup();
+    updateClientMocks.state.current = {
+      ...updateClientMocks.state.current,
+      status: "readyToRestart",
+      message: "Update downloaded. Restart to finish.",
+    } as AppUpdateState;
+    await openLeftAndCreateRightTemp(user);
+
+    await user.click(screen.getByRole("button", { name: "Restart" }));
+
+    expect(await screen.findByText(/^Update not applied yet/)).toBeInTheDocument();
+    expect(updateClientMocks.restartToApplyUpdate).not.toHaveBeenCalled();
   });
 });

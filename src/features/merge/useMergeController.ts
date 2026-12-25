@@ -24,6 +24,7 @@ import {
   fileStagingKey,
   invalidateStagingOperations,
   isCurrentStagingOperation,
+  sameText,
   stagingEntryPath,
   viewStagingKey,
 } from "./staging";
@@ -41,6 +42,7 @@ export interface MergeControllerContext {
   openPath(side: Side, path: string, confirmed?: boolean): Promise<string | undefined>;
   loadViewPairs(sourceId: string): Promise<ComparePair[]>;
   inspectViewEntry(pair: ComparePair, force?: boolean): Promise<EntryPreview | undefined>;
+  applySavedViewEdits(sourceId: string, saved: Record<string, string>): void;
 }
 
 export interface MergeControllerOptions {
@@ -49,13 +51,31 @@ export interface MergeControllerOptions {
   onMessage(message: string): void;
 }
 
+const SIGNED_CONFIRMATION_REQUIRED = "signed archive confirmation is required before save";
+
+// A copy replaces the whole entry in the backend plan, an earlier edit included.
+function withCopies(
+  entries: Record<string, StagedEntry>,
+  side: Side,
+  paths: string[],
+): Record<string, StagedEntry> {
+  const next = { ...entries };
+  for (const path of paths) {
+    delete next[fileStagingKey(side, path)];
+    next[path] = { side, kind: "copy" };
+  }
+  return next;
+}
+
 export function useMergeController({
   getContext,
   editor,
   onMessage,
 }: MergeControllerOptions) {
-  const [stagedTarget, setStagedTarget] = useState<Side>();
   const [stagedEntries, setStagedEntries] = useState<Record<string, StagedEntry>>({});
+  const stagedTarget = Object.values(stagedEntries).at(-1)?.side;
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [signedSavePrompt, setSignedSavePrompt] = useState<Side>();
   const [suppressSignedWarningForFile, setSuppressSignedWarningForFile] = useState(false);
   const [signedWarningSuppressions, setSignedWarningSuppressions] = useState<
@@ -77,65 +97,75 @@ export function useMergeController({
 
   const dismissStaleEdit = useCallback(() => setStaleEdit(null), []);
 
+  // The backend clears its plan when a save commits, so work staged meanwhile would
+  // be saved or dropped without the UI knowing which.
+  const refuseWhileSaving = useCallback(() => {
+    if (savingRef.current) onMessage("Wait for the save to finish before changing anything else.");
+    return savingRef.current;
+  }, [onMessage]);
+
   const copy = useCallback(async (
     from: Side,
     to: Side,
     pair = getContext().selected,
   ) => {
-    if (!pair) return;
+    if (!pair || refuseWhileSaving()) return;
     try {
       await stageCopy(from, to, pair.path);
-      setStagedTarget(to);
-      setStagedEntries((current) => ({
-        ...current,
-        [pair.path]: { side: to, kind: "copy" },
-      }));
+      setStagedEntries((current) => withCopies(current, to, [pair.path]));
       onMessage(`Staged ${pair.path}: ${from} -> ${to}`);
     } catch (error) {
       onMessage(String(error));
     }
-  }, [getContext, onMessage]);
+  }, [getContext, onMessage, refuseWhileSaving]);
 
   // Bulk copy stages every path and merges the staged entries once, so a
   // selection of two hundred files costs one re-render instead of two hundred.
   // A path that fails is reported and skipped: staged entries are per-file, so
   // there is nothing to roll back.
   const copyMany = useCallback(async (from: Side, to: Side, paths: string[]) => {
-    if (!paths.length) return;
-    const additions: Record<string, StagedEntry> = {};
+    if (!paths.length || refuseWhileSaving()) return;
+    const copied: string[] = [];
     let failure = "";
     for (const path of paths) {
       try {
         await stageCopy(from, to, path);
-        additions[path] = { side: to, kind: "copy" };
+        copied.push(path);
       } catch (error) {
         failure ||= String(error);
       }
     }
-    const staged = Object.keys(additions).length;
-    if (staged) {
-      setStagedTarget(to);
-      setStagedEntries((current) => ({ ...current, ...additions }));
-    }
+    const staged = copied.length;
+    if (staged) setStagedEntries((current) => withCopies(current, to, copied));
     onMessage(staged === paths.length
       ? `Staged ${staged} ${staged === 1 ? "file" : "files"} → ${to}`
       : `Staged ${staged} of ${paths.length} files → ${to}${failure ? `; ${failure}` : ""}`);
-  }, [onMessage]);
+  }, [onMessage, refuseWhileSaving]);
 
-  const save = useCallback(async (targetSide: Side, signedConfirmed = false) => {
+  const commitStaged = useCallback(async (targetSide: Side, signedConfirmed = false) => {
     const context = getContext();
     if (context.mode === "single") {
       if (!context.activeViewSource) return;
+      const sourceId = context.activeViewSource.id;
       try {
         const result = await commitView(
-          context.activeViewSource.id,
+          sourceId,
           context.backupEnabled,
         );
-        setStagedTarget(undefined);
+        context.applySavedViewEdits(sourceId, Object.fromEntries(
+          Object.entries(stagedEntriesRef.current).flatMap(([key, entry]) =>
+            entry.content === undefined ? [] : [[stagingEntryPath(key), entry.content]]),
+        ));
         setStagedEntries({});
-        await context.loadViewPairs(context.activeViewSource.id);
-        if (context.selected) {
-          await context.inspectViewEntry(context.selected, true);
+        await context.loadViewPairs(sourceId);
+        // The user may have moved on, for example with "Save and continue".
+        const current = getContext();
+        if (
+          current.mode === "single" &&
+          current.activeViewSource?.id === sourceId &&
+          current.selected
+        ) {
+          await current.inspectViewEntry(current.selected, true);
         }
         setStaleEdit(null);
         onMessage(
@@ -154,9 +184,10 @@ export function useMergeController({
       try {
         for (const side of dirty) {
           await commitMerge(side, context.backupEnabled, false);
+          setStagedEntries((current) => Object.fromEntries(
+            Object.entries(current).filter(([, entry]) => entry.side !== side),
+          ));
         }
-        setStagedTarget(undefined);
-        setStagedEntries({});
         for (const side of dirty) {
           const path = context.archives[side]?.path;
           if (path) await context.openPath(side, path, true);
@@ -174,11 +205,8 @@ export function useMergeController({
     try {
       const signed = context.archives[targetSide]?.metadata.signed ?? false;
       const signedPath = context.archives[targetSide]?.path ?? "";
-      if (
-        signed &&
-        !signedConfirmed &&
-        !signedWarningSuppressions[signedPath]
-      ) {
+      const confirmed = signedConfirmed || signedWarningSuppressions[signedPath] === true;
+      if (signed && !confirmed) {
         setSuppressSignedWarningForFile(false);
         setSignedSavePrompt(targetSide);
         return;
@@ -186,9 +214,8 @@ export function useMergeController({
       const result = await commitMerge(
         targetSide,
         context.backupEnabled,
-        signed,
+        confirmed,
       );
-      setStagedTarget(undefined);
       setStagedEntries({});
       const saveMessage =
         `Saved ${result.copiedEntries} entries to ${result.rewrittenPath}` +
@@ -204,9 +231,27 @@ export function useMergeController({
         reloadError ? `${saveMessage}; reload failed: ${reloadError}` : saveMessage,
       );
     } catch (error) {
+      // Only the backend knows that the change goes into a signed JAR inside this one.
+      if (String(error).includes(SIGNED_CONFIRMATION_REQUIRED)) {
+        setSuppressSignedWarningForFile(false);
+        setSignedSavePrompt(targetSide);
+        return;
+      }
       onMessage(String(error));
     }
-  }, [getContext, onMessage, signedWarningSuppressions, stagedEntries]);
+  }, [getContext, onMessage, reportStaleEdit, signedWarningSuppressions, stagedEntries]);
+
+  const save = useCallback(async (targetSide: Side, signedConfirmed = false) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await commitStaged(targetSide, signedConfirmed);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [commitStaged]);
 
   const confirmSignedSave = useCallback(() => {
     const targetSide = signedSavePrompt;
@@ -225,7 +270,6 @@ export function useMergeController({
   const clearStaged = useCallback(async () => {
     invalidateStagingOperations(editStageGenerationRef);
     await clearStagedCommand();
-    setStagedTarget(undefined);
     setStagedEntries({});
     setStaleEdit(null);
     editor.resetToLoadedPreview();
@@ -251,7 +295,6 @@ export function useMergeController({
       );
       stagedEntriesRef.current = next;
       setStagedEntries(next);
-      setStagedTarget(Object.values(next)[0]?.side);
       onMessage(String(error));
       return false;
     }
@@ -260,7 +303,6 @@ export function useMergeController({
     );
     stagedEntriesRef.current = next;
     setStagedEntries(next);
-    setStagedTarget(Object.values(next)[0]?.side);
     editor.resetToLoadedPreview();
     onMessage("Cleared staged changes for the temporary target.");
     return true;
@@ -279,12 +321,10 @@ export function useMergeController({
       }
       return next;
     });
-    if (entryPaths.length > 0) setStagedTarget(targetSide);
   }, []);
 
   const resetStagedProjection = useCallback(() => {
     invalidateStagingOperations(editStageGenerationRef);
-    setStagedTarget(undefined);
     setStagedEntries({});
     editor.resetToLoadedPreview();
   }, [editor]);
@@ -302,14 +342,20 @@ export function useMergeController({
       setStagedEntries((current) => {
         const next = { ...current };
         delete next[key];
-        if (Object.keys(next).length === 0) setStagedTarget(undefined);
         return next;
       });
+      const shown = getContext();
+      if (entry?.kind === "edit" && shown.selected?.path === bare) {
+        const content = shown.preview[entry.side]?.content ?? "";
+        if (shown.mode === "single" || !editor.setSideContent(entry.side, content)) {
+          editor.resetToLoadedPreview();
+        }
+      }
       onMessage(`Unstaged ${bare}.`);
     } catch (error) {
       onMessage(String(error));
     }
-  }, [getContext, onMessage, stagedEntries]);
+  }, [editor, getContext, onMessage, stagedEntries]);
 
   const stageEdit = useCallback(async (
     entryPath: string,
@@ -317,6 +363,7 @@ export function useMergeController({
     sourceId: string,
     model: EntryPreview,
   ) => {
+    if (refuseWhileSaving()) return;
     const context = getContext();
     if (
       model.path !== entryPath ||
@@ -333,8 +380,7 @@ export function useMergeController({
     const key = viewStagingKey(entryPath);
     const original = context.preview.left?.content ?? "";
     const previousEntry = stagedEntries[key];
-    const previousTarget = stagedTarget;
-    if (content === original) {
+    if (sameText(content, original)) {
       if (
         stagedEntries[key]?.kind === "edit" &&
         context.activeViewSource
@@ -345,7 +391,6 @@ export function useMergeController({
           setStagedEntries((current) => {
             const next = { ...current };
             delete next[key];
-            if (Object.keys(next).length === 0) setStagedTarget(undefined);
             return next;
           });
         } catch (error) {
@@ -359,9 +404,8 @@ export function useMergeController({
     try {
       setStagedEntries((current) => ({
         ...current,
-        [key]: { side: "left", kind: "edit" },
+        [key]: { side: "left", kind: "edit", content },
       }));
-      setStagedTarget("left");
       await stageViewWrite(sourceId, entryPath, content);
       if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return;
       setStaleEdit(null);
@@ -375,17 +419,18 @@ export function useMergeController({
         else delete next[key];
         return next;
       });
-      setStagedTarget((current) => current === "left" ? previousTarget : current);
       onMessage(String(error));
     }
-  }, [getContext, onMessage, reportStaleEdit, stagedEntries, stagedTarget]);
+  }, [getContext, onMessage, refuseWhileSaving, reportStaleEdit, stagedEntries]);
 
+  /** Resolves to false when the text was refused and is not staged. */
   const stageFileSide = useCallback(async (
     side: Side,
     entryPath: string,
     content: string,
     model: EntryPreview,
-  ) => {
+  ): Promise<boolean> => {
+    if (refuseWhileSaving()) return false;
     const context = getContext();
     if (
       model.path !== entryPath ||
@@ -393,29 +438,47 @@ export function useMergeController({
       context.selected?.path !== entryPath ||
       context.preview[side] !== model
     ) {
-      return;
+      return false;
     }
     const key = fileStagingKey(side, entryPath);
-    const original = model.content;
-    if (content === original) {
-      if (stagedEntries[key]?.kind === "edit") await unstage(key);
-      return;
-    }
     const generation = beginStagingOperation(editStageGenerationRef);
+    if (sameText(content, model.content)) {
+      if (stagedEntriesRef.current[key]?.kind !== "edit") return true;
+      try {
+        await unstageCommand(entryPath, side);
+        if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return true;
+        setStagedEntries((current) => {
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+        onMessage(`Unstaged ${entryPath}.`);
+      } catch (error) {
+        if (isCurrentStagingOperation(editStageGenerationRef, generation)) {
+          onMessage(String(error));
+        }
+      }
+      return true;
+    }
     const previousEntry = stagedEntries[key];
-    const previousTarget = stagedTarget;
     try {
       setStagedEntries((current) => ({
         ...current,
-        [key]: { side, kind: "edit" },
+        [key]: { side, kind: "edit", content },
       }));
-      setStagedTarget(side);
       await stageWrite(side, entryPath, content);
-      if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return;
+      if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return true;
+      setStagedEntries((current) => {
+        // The backend plan holds one change per entry, so this edit replaced the copy.
+        if (current[entryPath]?.side !== side) return current;
+        const { [entryPath]: _replaced, ...rest } = current;
+        return rest;
+      });
       setStaleEdit(null);
       onMessage(`Edited ${entryPath} on ${side} (unsaved)`);
+      return true;
     } catch (error) {
-      if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return;
+      if (!isCurrentStagingOperation(editStageGenerationRef, generation)) return true;
       onMessage(String(error));
       setStagedEntries((current) => {
         const next = { ...current };
@@ -423,34 +486,40 @@ export function useMergeController({
         else delete next[key];
         return next;
       });
-      setStagedTarget((current) => current === side ? previousTarget : current);
-      onMessage(String(error));
+      return false;
     }
-  }, [getContext, onMessage, reportStaleEdit, stagedEntries, stagedTarget, unstage]);
+  }, [getContext, onMessage, refuseWhileSaving, stagedEntries]);
 
   const takeAllTo = useCallback(async (target: Side) => {
     const context = getContext();
-    if (!context.isTextMerge || !context.selected) return;
-    const source: Side = target === "left" ? "right" : "left";
-    const content = editor.getSideContent(source);
+    if (!context.isTextMerge || !context.selected || refuseWhileSaving()) return;
+    const content = editor.getSideContent(target === "left" ? "right" : "left");
+    const before = editor.getSideContent(target);
+    const entryPath = context.selected.path;
     const model = context.preview[target];
     if (
       content === undefined ||
-      !context.selected ||
+      before === undefined ||
       !model ||
       !editor.setSideContent(target, content)
     ) {
       return;
     }
-    await stageFileSide(target, context.selected.path, content, model);
-  }, [editor, getContext, stageFileSide]);
+    if (await stageFileSide(target, entryPath, content, model)) return;
+    if (getContext().selected?.path === entryPath) editor.setSideContent(target, before);
+  }, [editor, getContext, refuseWhileSaving, stageFileSide]);
 
-  const moveHunkTo = useCallback((target: Side) => {
-    if (!getContext().isTextMerge) return;
+  const moveHunkTo = useCallback(async (target: Side) => {
+    const context = getContext();
+    if (!context.isTextMerge || !context.selected || refuseWhileSaving()) return;
     const hunk = editor.currentHunk();
     const left = editor.getSideContent("left");
     const right = editor.getSideContent("right");
-    if (!hunk || left === undefined || right === undefined) return;
+    const source: Side = target === "left" ? "right" : "left";
+    const entryPath = context.selected.path;
+    const targetModel = context.preview[target];
+    const sourceModel = context.preview[source];
+    if (!hunk || left === undefined || right === undefined || !targetModel || !sourceModel) return;
     const resolvedHunk =
       target === "left"
         ? {
@@ -469,20 +538,24 @@ export function useMergeController({
     const targetContent = target === "left" ? left : right;
     const sourceContent = target === "left" ? right : left;
     const result = moveHunk(targetContent, sourceContent, resolvedHunk);
-    const source: Side = target === "left" ? "right" : "left";
+    // Only standalone files take staged work on both sides. Between archives the
+    // backend refuses the second side, so there the hunk is copied, not moved.
+    const removeFromSource = context.isFileMerge;
     editor.setSideContent(target, result.target);
-    editor.setSideContent(source, result.source);
-    const context = getContext();
-    if (!context.selected) return;
-    const targetModel = context.preview[target];
-    const sourceModel = context.preview[source];
-    if (targetModel) {
-      void stageFileSide(target, context.selected.path, result.target, targetModel);
+    if (removeFromSource) editor.setSideContent(source, result.source);
+    if (!(await stageFileSide(target, entryPath, result.target, targetModel))) {
+      if (getContext().selected?.path !== entryPath) return;
+      editor.setSideContent(target, targetContent);
+      if (removeFromSource) editor.setSideContent(source, sourceContent);
+      return;
     }
-    if (sourceModel) {
-      void stageFileSide(source, context.selected.path, result.source, sourceModel);
-    }
-  }, [editor, getContext, onMessage, stageFileSide]);
+    if (removeFromSource) await stageFileSide(source, entryPath, result.source, sourceModel);
+  }, [editor, getContext, onMessage, refuseWhileSaving, stageFileSide]);
+
+  /** Unsaved text of an entry: of one Compare side, or of the View source without a side. */
+  const draftOf = useCallback((entryPath: string, side?: Side) => (
+    stagedEntriesRef.current[side ? fileStagingKey(side, entryPath) : viewStagingKey(entryPath)]?.content
+  ), []);
 
   const pendingOps = useMemo(
     () =>
@@ -502,6 +575,7 @@ export function useMergeController({
       signedSavePrompt,
       suppressSignedWarningForFile,
       staleEdit,
+      saving,
     },
     setters: {
       setSignedSavePrompt,
@@ -522,6 +596,7 @@ export function useMergeController({
       stageFileSide,
       takeAllTo,
       moveHunkTo,
+      draftOf,
     },
     pendingOps,
   };

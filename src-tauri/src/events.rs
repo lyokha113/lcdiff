@@ -14,10 +14,12 @@ pub(crate) struct AppActionPayload {
     pub(crate) action_id: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OsOpenPathsPayload {
     pub(crate) paths: Vec<String>,
+    /// Class to select once two sources are open in Compare.
+    pub(crate) focus: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,8 +51,8 @@ pub(crate) fn emit_search_progress(window: &Window, payload: SearchProgress) -> 
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn emit_open_paths<R: Runtime>(app: &AppHandle<R>, paths: Vec<String>) {
-    if let Err(error) = app.emit(OS_OPEN_PATHS, OsOpenPathsPayload { paths }) {
+pub(crate) fn emit_open_paths<R: Runtime>(app: &AppHandle<R>, request: OsOpenPathsPayload) {
+    if let Err(error) = app.emit(OS_OPEN_PATHS, request) {
         eprintln!("failed to emit {OS_OPEN_PATHS}: {error}");
     }
 }

@@ -28,6 +28,7 @@ import {
   openArchive,
   openCompareSources,
   openViewSource,
+  findRebuiltEntries,
   pendingOpenPaths,
   platformHints,
   prefetchSiblings,
@@ -236,6 +237,11 @@ describe("typed IPC command facade", () => {
       args: { side: "left", entryPath: "pkg/Main.class" },
     },
     { name: "pending_open_paths", call: () => pendingOpenPaths() },
+    {
+      name: "find_rebuilt_entries",
+      call: () => findRebuiltEntries("lib/inner.jar"),
+      args: { nestedPath: "lib/inner.jar" },
+    },
   ];
 
   for (const { name, call, args } of cases) {
@@ -302,7 +308,7 @@ describe("wire DTO declarations", () => {
       side: "left",
       hit,
     };
-    const paths: OsOpenPathsPayload = { paths: ["/tmp/a.jar"] };
+    const paths: OsOpenPathsPayload = { paths: ["/tmp/a.jar"], focus: null };
     const action: AppActionPayload = { actionId: "open-left-file" };
     const textFile: TextFileContent = {
       path: "/tmp/notes.txt",

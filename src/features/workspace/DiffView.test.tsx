@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type * as React from "react";
+import { useEffect, useRef } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { DiffView } from "./DiffView";
@@ -45,6 +46,7 @@ type RenderDiffViewOverrides = Partial<
     | "diffNavigator"
     | "onContentFilterChange"
     | "onDiffEditEither"
+    | "onDiffMount"
     | "preview"
     | "tempSession"
     | "tempBusy"
@@ -96,13 +98,14 @@ function renderDiffView(
     ...overrides,
   } satisfies React.ComponentProps<typeof DiffView>;
 
-  render(
+  const view = (next: RenderDiffViewOverrides = {}) => (
     <TooltipProvider>
-      <DiffView {...props} />
-    </TooltipProvider>,
+      <DiffView {...props} {...next} />
+    </TooltipProvider>
   );
+  const { rerender } = render(view());
 
-  return props;
+  return { ...props, rerenderWith: (next: RenderDiffViewOverrides) => rerender(view(next)) };
 }
 
 function diffOptions() {
@@ -321,6 +324,7 @@ describe("DiffView", () => {
     let onRightChange: ((event: { isFlush: boolean }) => void) | undefined;
     const originalEditor = {
       getValue: () => "changed left",
+      setValue: vi.fn(),
       onDidChangeModelContent: vi.fn((handler) => {
         onLeftChange = handler;
         return { dispose: vi.fn() };
@@ -328,6 +332,7 @@ describe("DiffView", () => {
     };
     const modifiedEditor = {
       getValue: () => "changed right",
+      setValue: vi.fn(),
       onDidChangeModelContent: vi.fn((handler) => {
         onRightChange = handler;
         return { dispose: vi.fn() };
@@ -508,5 +513,62 @@ describe("DiffView", () => {
     expect(props.onCopy).toHaveBeenCalledTimes(1);
     expect(props.onTakeAll).toHaveBeenCalledWith(allowedTarget);
     expect(props.onMoveHunk).toHaveBeenCalledWith(allowedTarget);
+  });
+
+  it("loads the shown text itself and never takes that for typing", () => {
+    // Like the real wrapper: a new `modified` prop is written with a plain edit, and
+    // a kept model still holds what an earlier comparison showed.
+    const models = { left: "stale left", right: "stale right" };
+    const listeners: Array<(event: { isFlush: boolean }) => void> = [];
+    const pane = (side: "left" | "right") => ({
+      getValue: () => models[side],
+      setValue: (text: string) => { models[side] = text; },
+      onDidChangeModelContent: (listener: (event: { isFlush: boolean }) => void) => {
+        listeners.push(listener);
+        return { dispose: vi.fn() };
+      },
+    });
+    const panes = { left: pane("left"), right: pane("right") };
+    const shownOnMount: string[] = [];
+    diffEditorMock.mockImplementation((raw: unknown) => {
+      const props = raw as { modified: string; onMount: (editor: unknown, monaco: unknown) => void };
+      const mounted = useRef(false);
+      useEffect(() => {
+        if (mounted.current) {
+          models.right = props.modified;
+          for (const listener of listeners) listener({ isFlush: false });
+          return;
+        }
+        mounted.current = true;
+        props.onMount({
+          getOriginalEditor: () => panes.left,
+          getModifiedEditor: () => panes.right,
+          onDidDispose: vi.fn(),
+        }, {});
+      }, [props.modified]);
+      return <div data-testid="diff-editor" />;
+    });
+    const onDiffEditEither = vi.fn();
+    const preview = (path: string, text: string) => ({
+      left: { path, kind: "text" as const, language: "plaintext", content: `${text} left\r\n` },
+      right: { path, kind: "text" as const, language: "plaintext", content: `${text} right\r\n` },
+    });
+    const { rerenderWith } = renderDiffView("compare", DEFAULT_UI_PREFERENCES, "dark", {
+      preview: preview("a.txt", "a"),
+      diffEditableSides: { left: true, right: true },
+      onDiffMount: () => { shownOnMount.push(models.left, models.right); },
+      onDiffEditEither,
+    });
+    expect(shownOnMount).toEqual(["a left\r\n", "a right\r\n"]);
+
+    rerenderWith({ preview: preview("b.txt", "b") });
+
+    expect(models).toEqual({ left: "b left\r\n", right: "b right\r\n" });
+    expect(onDiffEditEither).not.toHaveBeenCalled();
+
+    models.right = "typed";
+    listeners[1]({ isFlush: false });
+    expect(onDiffEditEither).toHaveBeenCalledWith("right", "typed");
+    diffEditorMock.mockImplementation(() => <div data-testid="diff-editor" />);
   });
 });

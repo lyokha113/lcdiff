@@ -28,11 +28,8 @@ function newFolder(name: string, path: string): MutableFolder {
 }
 
 export function isDirectoryPair(pair: ComparePair): boolean {
-  return (
-    pair.path.endsWith("/") ||
-    pair.left?.kind === "directory" ||
-    pair.right?.kind === "directory"
-  );
+  // Not by name: Java runs a class stored as "p/D.class/", so such an entry must show.
+  return [pair.left, pair.right].every((entry) => !entry || entry.kind === "directory");
 }
 
 function parentClassLeafName(leafName: string): string | undefined {
@@ -64,7 +61,8 @@ export function buildTree(pairs: ComparePair[]): TreeNode[] {
       folder.hasLeft ||= Boolean(pair.left);
       folder.hasRight ||= Boolean(pair.right);
     }
-    const leafName = segments[segments.length - 1] ?? pair.path;
+    // The slash stays visible, and keeps the entry apart from a real "D.class".
+    const leafName = (segments[segments.length - 1] ?? "") + (pair.path.endsWith("/") ? "/" : "");
     const file: TreeFile = { kind: "file", name: leafName, path: pair.path, pair };
     const list = fileLists.get(folder) ?? [];
     list.push(file);
@@ -165,4 +163,18 @@ export function orderedFiles(nodes: TreeNode[], nestedTrees: Map<string, TreeNod
 /** Folder and archive paths that must be open for `path` to be visible. */
 export function ancestorPaths(path: string): string[] {
   return [...path.matchAll(/\//g)].map(({ index }) => path.slice(0, index).replace(/!$/, ""));
+}
+
+/**
+ * The entry a `--focus` argument names: an entry path, `com.x.Foo`, or a bare
+ * `Foo` when only one class has that name.
+ */
+export function findPairForFocus(pairs: ComparePair[], focus: string): ComparePair | undefined {
+  const exact = pairs.find((pair) => pair.path === focus);
+  if (exact) return exact;
+  const classPath = `${focus.replace(/\.class$/, "").replaceAll(".", "/")}.class`;
+  const named = pairs.filter(
+    (pair) => pair.path === classPath || pair.path.endsWith(`/${classPath}`),
+  );
+  return named.find((pair) => pair.path === classPath) ?? (named.length === 1 ? named[0] : undefined);
 }

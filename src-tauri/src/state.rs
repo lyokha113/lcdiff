@@ -12,14 +12,15 @@ use cap_std::{
 };
 use lcdiff_core::{
     Archive, ArchiveEntry, ArchiveMetadata, ArchiveSourceKind, CommitOptions, CommitResult,
-    DEFAULT_DECOMPILE_ENGINE, DecompileEngine, EntryKind, MergePlan, NestedArchiveCache,
-    create_empty_archive, edit, export_archive_atomic,
+    DEFAULT_DECOMPILE_ENGINE, DecompileEngine, EntryKind, Error as CoreError, MergePlan,
+    NestedArchiveCache, create_empty_archive, edit, export_archive_atomic,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::{
     Side,
+    events::OsOpenPathsPayload,
     sidecar_process::{SidecarClient, SidecarShutdown},
 };
 
@@ -560,7 +561,9 @@ pub(crate) struct AppState {
     sidecar_shutdowns: SidecarShutdowns,
     pub(crate) prefetch_generation: [Arc<AtomicU64>; 2],
     pub(crate) deep_search_generation: Arc<AtomicU64>,
-    pending_open_paths: Vec<String>,
+    pub(crate) rebuild_generation: Arc<AtomicU64>,
+    open_tickets: [u64; 2],
+    pending_open_paths: OsOpenPathsPayload,
 }
 
 impl Default for AppState {
@@ -662,7 +665,9 @@ impl AppState {
             sidecar_shutdowns,
             prefetch_generation: [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
             deep_search_generation: Arc::new(AtomicU64::new(0)),
-            pending_open_paths: Vec::new(),
+            rebuild_generation: Arc::new(AtomicU64::new(0)),
+            open_tickets: [0; 2],
+            pending_open_paths: OsOpenPathsPayload::default(),
         }
     }
 
@@ -670,11 +675,14 @@ impl AppState {
         self.sidecar_shutdowns.clone()
     }
 
-    pub(crate) fn push_pending_open_paths(&mut self, paths: Vec<String>) {
-        self.pending_open_paths.extend(paths);
+    pub(crate) fn push_pending_open_paths(&mut self, request: OsOpenPathsPayload) {
+        // Two requests must not merge into one: two paths mean "compare these".
+        if !request.paths.is_empty() {
+            self.pending_open_paths = request;
+        }
     }
 
-    pub(crate) fn take_pending_open_paths(&mut self) -> Vec<String> {
+    pub(crate) fn take_pending_open_paths(&mut self) -> OsOpenPathsPayload {
         std::mem::take(&mut self.pending_open_paths)
     }
 
@@ -762,12 +770,14 @@ impl AppState {
         let Some(current) = archive(self, side) else {
             return Ok(());
         };
-        if !current.changed_on_disk().map_err(|error| error.to_string())? {
+        if !current
+            .changed_on_disk()
+            .map_err(|error| error.to_string())?
+        {
             return Ok(());
         }
         let path = current.path().to_path_buf();
-        let reopened =
-            Archive::open(path.to_string_lossy()).map_err(|error| error.to_string())?;
+        let reopened = Archive::open(path.to_string_lossy()).map_err(|error| error.to_string())?;
         *archive_mut(self, side) = Some(reopened);
         *nested_cache_mut(self, side) = fresh_nested_cache()?;
         Ok(())
@@ -900,7 +910,11 @@ impl AppState {
             .view_sources
             .get_mut(source_id)
             .ok_or_else(|| format!("view source is not loaded: {source_id}"))?;
-        if source.archive.metadata().signed {
+        if source
+            .plan
+            .touches_signed_archive(&source.archive)
+            .map_err(|error| error.to_string())?
+        {
             return Err("signed archives must be edited in Compare mode".to_owned());
         }
         let result = source
@@ -960,6 +974,31 @@ impl AppState {
             return Err("temporary merge target cannot be replaced".to_owned());
         }
         Ok(())
+    }
+
+    /// Reading a big archive takes time, and another open may start meanwhile.
+    /// Only the newest one for a side may install what it read; otherwise a slow
+    /// open would replace the files the window already shows.
+    pub(crate) fn begin_open(&mut self, sides: &[Side]) -> [u64; 2] {
+        for side in sides {
+            self.open_tickets[side.index()] += 1;
+        }
+        self.open_tickets
+    }
+
+    pub(crate) fn ensure_latest_open(
+        &self,
+        sides: &[Side],
+        tickets: [u64; 2],
+    ) -> Result<(), String> {
+        if sides
+            .iter()
+            .all(|side| self.open_tickets[side.index()] == tickets[side.index()])
+        {
+            Ok(())
+        } else {
+            Err("this open was superseded by a newer open".to_owned())
+        }
     }
 
     pub(crate) fn install_archive(
@@ -1780,6 +1819,14 @@ impl AppState {
         let source = archive(self, from)
             .ok_or("source archive is not loaded")?
             .clone();
+        // Refuse at once what the save would refuse later.
+        if let Some(target) = archive(self, to)
+            && target.metadata().source_kind == ArchiveSourceKind::File
+            && source.metadata().source_kind != ArchiveSourceKind::File
+            && target.entry(entry_path).is_none()
+        {
+            return Err(CoreError::SingleFileTarget(target.path().to_path_buf()).to_string());
+        }
         self.plan_mut(to)
             .stage_copy(&source, entry_path, entry_path)
             .map_err(|error| error.to_string())?;
@@ -1829,7 +1876,12 @@ impl AppState {
         let target = archive(self, target_side)
             .ok_or("target archive is not loaded")?
             .clone();
-        if target.metadata().signed && !confirm_signed {
+        if !confirm_signed
+            && self
+                .plan_mut(target_side)
+                .touches_signed_archive(&target)
+                .map_err(|error| error.to_string())?
+        {
             return Err("signed archive confirmation is required before save".to_owned());
         }
         let result = self
@@ -3389,6 +3441,16 @@ impl ExportDestinationBinding {
                 .map(|cleanup| format!("; cleanup failed: {cleanup}"))
                 .unwrap_or_default();
             return Err(format!("{error}{cleanup_error}"));
+        }
+        // An export over an existing file keeps that file's permissions.
+        #[cfg(unix)]
+        if let Ok(existing) = self.parent.symlink_metadata(&self.file_name)
+            && existing.is_file()
+            && let Some(written) = &artifacts.write.durability_handle
+        {
+            written
+                .set_permissions(existing.permissions())
+                .map_err(|error| error.to_string())?;
         }
         if let Err(error) = self.rename_artifact_to_destination(&artifacts.write.name, true) {
             let cleanup_error = artifacts
@@ -5615,10 +5677,12 @@ pub(crate) fn prepare_compare_archives(
 pub(crate) fn install_prepared_compare_archives(
     shared_state: &SharedState,
     prepared: PreparedCompareArchives,
+    tickets: [u64; 2],
 ) -> Result<(ArchiveSummary, ArchiveSummary, DisplacedCompareArchives), String> {
     let mut state = shared_state
         .lock()
         .map_err(|_| "state lock is poisoned".to_owned())?;
+    state.ensure_latest_open(&[Side::Left, Side::Right], tickets)?;
     state.ensure_replaceable_side(Side::Left)?;
     state.ensure_replaceable_side(Side::Right)?;
     if state.any_pending() {

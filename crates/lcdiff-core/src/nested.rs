@@ -7,25 +7,65 @@ pub fn is_nested(path: &str) -> bool {
     path.contains(ARCHIVE_SEPARATOR)
 }
 
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+};
 
 use tempfile::TempDir;
 
-use crate::{Archive, Result};
+use crate::{Archive, ArchiveSourceKind, Error, Result};
+
+/// The folder all caches of this process extract into. It goes away with the last
+/// cache, or at exit, when the caches are not dropped.
+static EXTRACTION_ROOT: Mutex<Weak<TempDir>> = Mutex::new(Weak::new());
+
+fn extraction_root() -> Result<Arc<TempDir>> {
+    let mut shared = EXTRACTION_ROOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(root) = shared.upgrade() {
+        return Ok(root);
+    }
+    let root = Arc::new(
+        tempfile::Builder::new()
+            .prefix("lcdiff-nested-")
+            .tempdir()?,
+    );
+    *shared = Arc::downgrade(&root);
+    Ok(root)
+}
+
+/// Delete everything extracted by this process. Call it only when the process
+/// ends: open nested archives cannot be read afterwards.
+pub fn remove_extracted_archives() {
+    let shared = EXTRACTION_ROOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(root) = shared.upgrade() {
+        fs::remove_dir_all(root.path()).ok();
+    }
+}
 
 /// Extracts nested archives to temp files on demand and caches the opened
 /// `Archive` keyed by its archive-chain prefix (e.g. `"lib/inner.jar"` or
 /// `"lib/inner.jar!/inner2.jar"`).
 pub struct NestedArchiveCache {
     temp_dir: TempDir,
+    // Dropped after `temp_dir`, which is inside it.
+    _root: Arc<TempDir>,
     archives: HashMap<String, Archive>,
     counter: usize,
 }
 
 impl NestedArchiveCache {
     pub fn new() -> Result<Self> {
+        let root = extraction_root()?;
         Ok(Self {
-            temp_dir: tempfile::tempdir()?,
+            temp_dir: tempfile::tempdir_in(root.path())?,
+            _root: root,
             archives: HashMap::new(),
             counter: 0,
         })
@@ -52,10 +92,10 @@ impl NestedArchiveCache {
                 format!("{prefix}{ARCHIVE_SEPARATOR}{segment}")
             };
             if !self.archives.contains_key(&prefix) {
-                let bytes = current.read_entry(segment)?;
                 let path = self.next_temp_path();
-                fs::write(&path, &bytes)?;
-                let archive = Archive::open_validated(path)?;
+                let archive = extract(&current, segment, &path).inspect_err(|_| {
+                    fs::remove_file(&path).ok();
+                })?;
                 self.archives.insert(prefix.clone(), archive);
             }
             current = self.archives.get(&prefix).expect("just inserted").clone();
@@ -81,6 +121,16 @@ impl NestedArchiveCache {
         self.counter += 1;
         self.temp_dir.path().join(name)
     }
+}
+
+fn extract(parent: &Archive, entry: &str, path: &Path) -> Result<Archive> {
+    parent.copy_entry(entry, &mut File::create(path)?)?;
+    let archive = Archive::open_validated(path.to_path_buf())?;
+    // Opened as a single file it would hold itself, without end.
+    if archive.metadata().source_kind == ArchiveSourceKind::File {
+        return Err(Error::InvalidArchive(PathBuf::from(entry)));
+    }
+    Ok(archive)
 }
 
 #[cfg(test)]

@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauri = vi.hoisted(() => ({
   check: vi.fn(),
+  getBundleType: vi.fn(),
   getVersion: vi.fn(),
   openUrl: vi.fn(),
   relaunch: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/app", () => ({
+  getBundleType: tauri.getBundleType,
   getVersion: tauri.getVersion,
 }));
 
@@ -37,20 +39,23 @@ import {
 import type { NativeDownloadEvent } from "@/ipc/updater";
 
 type TestUpdate = NonNullable<AppUpdateState["update"]> & {
-  downloadAndInstall: ReturnType<typeof vi.fn>;
+  download: ReturnType<typeof vi.fn>;
+  install: ReturnType<typeof vi.fn>;
 };
 
 function availableUpdate(version = "0.4.0", body = "Release notes"): TestUpdate {
   return {
     version,
     body,
-    downloadAndInstall: vi.fn().mockResolvedValue(undefined),
+    download: vi.fn().mockResolvedValue(undefined),
+    install: vi.fn().mockResolvedValue(undefined),
   } as unknown as TestUpdate;
 }
 
 describe("update client", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    tauri.getBundleType.mockResolvedValue("appimage");
     tauri.getVersion.mockResolvedValue("0.3.4");
     tauri.check.mockResolvedValue(null);
     tauri.openUrl.mockResolvedValue(undefined);
@@ -102,6 +107,34 @@ describe("update client", () => {
     });
   });
 
+  it.each(["deb", "rpm"])("sends a %s install to the release page", async (bundleType) => {
+    tauri.check.mockResolvedValue(availableUpdate());
+    tauri.getBundleType.mockResolvedValue(bundleType);
+
+    const state = await checkForAppUpdate("manual");
+
+    expect(state).toMatchObject({ status: "fallback", latestVersion: "0.4.0", releaseUrl: RELEASE_URL });
+    expect(state.update).toBeUndefined();
+  });
+
+  it("still offers the update when the bundle type is unknown", async () => {
+    tauri.check.mockResolvedValue(availableUpdate());
+    tauri.getBundleType.mockRejectedValue(new Error("not allowed"));
+
+    expect((await checkForAppUpdate("manual")).status).toBe("available");
+  });
+
+  it("does not install when the user keeps their unsaved work", async () => {
+    const update = availableUpdate();
+    const state: AppUpdateState = { ...IDLE_UPDATE_STATE, status: "available", update };
+
+    const next = await downloadAndInstallAppUpdate(state, undefined, async () => false);
+
+    expect(update.download).toHaveBeenCalledOnce();
+    expect(update.install).not.toHaveBeenCalled();
+    expect(next).toMatchObject({ status: "available", update });
+  });
+
   it("transitions to readyToRestart after install succeeds", async () => {
     const update = availableUpdate();
     const state: AppUpdateState = {
@@ -119,12 +152,13 @@ describe("update client", () => {
       status: "readyToRestart",
       message: "Update downloaded. Restart to finish.",
     });
-    expect(update.downloadAndInstall).toHaveBeenCalledOnce();
+    expect(update.download).toHaveBeenCalledOnce();
+    expect(update.install).toHaveBeenCalledOnce();
   });
 
   it("returns fallback when install fails", async () => {
     const update = availableUpdate();
-    update.downloadAndInstall.mockRejectedValue(new Error("disk full"));
+    update.download.mockRejectedValue(new Error("disk full"));
     const state: AppUpdateState = {
       ...IDLE_UPDATE_STATE,
       status: "available",
@@ -173,14 +207,15 @@ function pendingUpdate(): EventUpdate {
     body: "Release notes",
     listener: undefined as ((event: NativeDownloadEvent) => void) | undefined,
     resolveInstall: () => undefined,
-    downloadAndInstall: vi.fn(),
+    download: vi.fn(),
+    install: vi.fn().mockResolvedValue(undefined),
   } as unknown as EventUpdate;
-  update.downloadAndInstall = vi.fn((listener?: (event: NativeDownloadEvent) => void) => {
+  update.download = vi.fn((listener?: (event: NativeDownloadEvent) => void) => {
     update.listener = listener;
     return new Promise<void>((resolve) => {
       update.resolveInstall = resolve;
     });
-  }) as unknown as TestUpdate["downloadAndInstall"];
+  }) as unknown as TestUpdate["download"];
   return update;
 }
 

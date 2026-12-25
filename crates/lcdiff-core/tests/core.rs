@@ -5,9 +5,10 @@ use std::{
 };
 
 use lcdiff_core::{
-    Archive, ArchiveSourceKind, CommitOptions, DecompileEngine, DecompileOptions, EntryKind,
-    MergePlan, PairStatus, SidecarAction, SidecarRequest, compare, create_empty_archive,
-    export_archive_atomic, read_frame, search_constant_pool, validate_path, write_frame,
+    Archive, ArchiveSourceKind, CommitOptions, DecompileEngine, DecompileOptions, EntryKind, Error,
+    MergePlan, NestedArchiveCache, PairStatus, SidecarAction, SidecarRequest, compare,
+    create_empty_archive, export_archive_atomic, read_frame, search_constant_pool, validate_path,
+    write_frame,
 };
 use tempfile::tempdir;
 use zip::{DateTime, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -838,7 +839,7 @@ fn commit_copies_entry_two_levels_deep() {
     .unwrap();
     let result = plan.commit(&target, CommitOptions::default()).unwrap();
     assert_eq!(result.copied_entries, 1);
-    assert!(result.signature_invalidated); // nested rewrite flags it
+    assert!(!result.signature_invalidated); // none of the three is signed
 
     // Unwind: outer -> middle -> inner must hold the new entry + preserve old.
     let rewritten = Archive::open(target_path.to_string_lossy()).unwrap();
@@ -852,4 +853,391 @@ fn commit_copies_entry_two_levels_deep() {
         read_zip_entry_from_bytes(&inner_after, "com/old.txt").unwrap(),
         b"OLD"
     );
+}
+
+fn names_and_bytes(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let archive = Archive::open_validated(path.to_path_buf()).unwrap();
+    archive
+        .entries()
+        .map(|entry| {
+            (
+                entry.path.clone(),
+                archive.read_entry(&entry.path).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// Stage `entries` from `source` under the same names and commit without backup.
+fn copy_entries(source: &Path, target: &Path, entries: &[&str]) -> lcdiff_core::Result<()> {
+    let source = Archive::open_validated(source.to_path_buf())?;
+    let target = Archive::open_validated(target.to_path_buf())?;
+    let mut plan = MergePlan::new();
+    for entry in entries {
+        plan.stage_copy(&source, entry, entry)?;
+    }
+    plan.commit(&target, CommitOptions::default()).map(|_| ())
+}
+
+#[test]
+fn saving_into_an_executable_jar_keeps_its_script_and_entries() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("plain.jar");
+    let target = dir.path().join("exec.jar");
+    create_zip(&source, &[("app/A.class", b"NEW")]);
+    create_zip(&target, &[("app/A.class", b"OLD"), ("app/B.class", b"B")]);
+    let script = b"#!/bin/sh\nexit 0\n";
+    let mut bytes = script.to_vec();
+    bytes.extend(fs::read(&target).unwrap());
+    fs::write(&target, bytes).unwrap();
+
+    copy_entries(&source, &target, &["app/A.class"]).unwrap();
+
+    assert!(fs::read(&target).unwrap().starts_with(script));
+    assert_eq!(
+        names_and_bytes(&target),
+        [
+            ("app/A.class".to_owned(), b"NEW".to_vec()),
+            ("app/B.class".to_owned(), b"B".to_vec())
+        ]
+    );
+    // A second save must not grow or lose the script either.
+    copy_entries(&source, &target, &["app/A.class"]).unwrap();
+    assert_eq!(
+        fs::read(&target)
+            .unwrap()
+            .windows(9)
+            .filter(|window| window == b"#!/bin/sh")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_single_file_target_rejects_an_entry_that_is_not_that_file() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("plain.jar");
+    let target = dir.path().join("notes.txt");
+    create_zip(
+        &source,
+        &[("app/A.class", b"NEW"), ("notes.txt", b"new notes")],
+    );
+    fs::write(&target, "my notes").unwrap();
+
+    assert!(matches!(
+        copy_entries(&source, &target, &["app/A.class"]),
+        Err(Error::SingleFileTarget(_))
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"my notes");
+
+    copy_entries(&source, &target, &["notes.txt"]).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"new notes");
+}
+
+#[test]
+fn a_forged_crc_does_not_make_a_changed_entry_identical() {
+    let dir = tempdir().unwrap();
+    let good = dir.path().join("good.jar");
+    let evil = dir.path().join("evil.jar");
+    create_zip(&good, &[("a.txt", b"allow=false"), ("b.txt", b"same")]);
+    create_zip(&evil, &[("a.txt", b"allow=TRUE!"), ("b.txt", b"same")]);
+    let mut bytes = fs::read(&evil).unwrap();
+    let real = crc32fast::hash(b"allow=TRUE!").to_le_bytes();
+    let forged = crc32fast::hash(b"allow=false").to_le_bytes();
+    for index in 0..bytes.len() - 4 {
+        if bytes[index..index + 4] == real {
+            bytes[index..index + 4].copy_from_slice(&forged);
+        }
+    }
+    fs::write(&evil, bytes).unwrap();
+
+    let good = Archive::open_validated(good).unwrap();
+    let evil = Archive::open_validated(evil).unwrap();
+    assert_eq!(
+        good.entry("a.txt").unwrap().crc32,
+        evil.entry("a.txt").unwrap().crc32
+    );
+    let statuses = compare(&good, &evil)
+        .pairs
+        .into_iter()
+        .map(|pair| pair.status)
+        .collect::<Vec<_>>();
+    assert_eq!(statuses, [PairStatus::Different, PairStatus::Identical]);
+}
+
+#[test]
+fn a_huge_claimed_size_is_an_error_and_not_a_crash() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("huge.jar");
+    let file = File::create(&path).unwrap();
+    let mut writer = ZipWriter::new(file);
+    writer
+        .start_file("a.txt", SimpleFileOptions::default().large_file(true))
+        .unwrap();
+    writer.write_all(b"small").unwrap();
+    writer.finish().unwrap();
+    // Claim 2^60 bytes through the ZIP64 field of the central directory.
+    let mut bytes = fs::read(&path).unwrap();
+    let central = bytes
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+        .unwrap();
+    let end = bytes
+        .windows(4)
+        .position(|window| window == b"PK\x05\x06")
+        .unwrap();
+    let mut extra = vec![1, 0, 8, 0];
+    extra.extend((1_u64 << 60).to_le_bytes());
+    let old_extra = u16::from_le_bytes([bytes[central + 30], bytes[central + 31]]) as usize;
+    let name_end = central + 46 + "a.txt".len();
+    bytes[central + 24..central + 28].fill(0xff);
+    bytes[central + 30..central + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+    bytes.splice(name_end..name_end + old_extra, extra.iter().copied());
+    let end = end + extra.len() - old_extra;
+    let size = (end - central) as u32;
+    bytes[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let archive = Archive::open_validated(path).unwrap();
+    assert_eq!(archive.entry("a.txt").unwrap().uncompressed_size, 1 << 60);
+    assert_eq!(archive.read_entry("a.txt").unwrap(), b"small");
+}
+
+#[test]
+fn a_folder_target_is_never_written_through_a_link_or_another_spelling() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("s.jar");
+    let target = dir.path().join("target");
+    create_zip(
+        &source,
+        &[
+            ("a/a.class", b"lower"),
+            ("link/x.txt", b"escaped"),
+            ("new.txt", b"new"),
+        ],
+    );
+    fs::create_dir_all(target.join("a")).unwrap();
+    fs::write(target.join("a/A.class"), "UPPER").unwrap();
+
+    #[cfg(unix)]
+    {
+        fs::create_dir(dir.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink("../outside", target.join("link")).unwrap();
+        assert!(matches!(
+            copy_entries(&source, &target, &["new.txt", "link/x.txt"]),
+            Err(Error::SymlinkInTarget(_))
+        ));
+        assert_eq!(fs::read_dir(dir.path().join("outside")).unwrap().count(), 0);
+        // One bad entry stops the save before anything is written.
+        assert!(!target.join("new.txt").exists());
+        assert_eq!(
+            Archive::open_validated(target.clone())
+                .unwrap()
+                .skipped_links(),
+            ["link"]
+        );
+    }
+
+    if target.join("a/a.class").exists() {
+        assert!(matches!(
+            copy_entries(&source, &target, &["a/a.class"]),
+            Err(Error::NameCollision(_))
+        ));
+        assert_eq!(fs::read(target.join("a/A.class")).unwrap(), b"UPPER");
+    }
+}
+
+#[test]
+fn two_new_names_that_are_one_file_on_disk_are_refused() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("s.jar");
+    let target = dir.path().join("target");
+    create_zip(&source, &[("O$A.class", b"upper"), ("O$a.class", b"lower")]);
+    fs::create_dir(&target).unwrap();
+    fs::write(dir.path().join("probe"), "").unwrap();
+    let one_file = dir.path().join("PROBE").exists();
+
+    let result = copy_entries(&source, &target, &["O$A.class", "O$a.class"]);
+
+    if one_file {
+        assert!(matches!(result, Err(Error::NameCollision(_))));
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    } else {
+        result.unwrap();
+        assert_eq!(fs::read(target.join("O$a.class")).unwrap(), b"lower");
+    }
+}
+
+#[test]
+fn a_staged_inner_archive_keeps_all_its_entries_next_to_an_edit_inside_it() {
+    let dir = tempdir().unwrap();
+    let inner = |text: &[u8]| {
+        let path = dir.path().join("inner.tmp");
+        create_zip(&path, &[("x.txt", text), ("y.txt", text)]);
+        fs::read(path).unwrap()
+    };
+    let source = dir.path().join("s.jar");
+    let target = dir.path().join("t.jar");
+    create_zip(&source, &[("lib/inner.jar", &inner(b"new"))]);
+    create_zip(&target, &[("lib/inner.jar", &inner(b"old"))]);
+
+    copy_entries(&source, &target, &["lib/inner.jar", "lib/inner.jar!/x.txt"]).unwrap();
+
+    let target = Archive::open_validated(target).unwrap();
+    let mut cache = NestedArchiveCache::new().unwrap();
+    let inner = cache.resolve_archive(&target, "lib/inner.jar").unwrap();
+    assert_eq!(inner.read_entry("y.txt").unwrap(), b"new");
+}
+
+#[test]
+fn saving_keeps_archive_details_and_stores_new_inner_archives() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("s.jar");
+    let target = dir.path().join("t.jar");
+    create_zip(&source, &[("lib/new.jar", b"PK"), ("a.txt", b"new")]);
+    let mut writer = ZipWriter::new(File::create(&target).unwrap());
+    writer.set_comment("release 7");
+    writer
+        .start_file("a.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"old").unwrap();
+    writer
+        .add_symlink("current", "a.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.finish().unwrap();
+
+    copy_entries(&source, &target, &["lib/new.jar", "a.txt"]).unwrap();
+
+    let mut zip = zip::ZipArchive::new(File::open(&target).unwrap()).unwrap();
+    assert_eq!(zip.comment(), b"release 7");
+    assert!(zip.by_name("current").unwrap().is_symlink());
+    assert_eq!(
+        zip.by_name("lib/new.jar").unwrap().compression(),
+        zip::CompressionMethod::Stored
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_keeps_permissions_and_follows_a_link_to_the_real_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real.json");
+    let link = dir.path().join("link.json");
+    fs::write(&real, "{}").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink("real.json", &link).unwrap();
+
+    let target = Archive::open_validated(link.clone()).unwrap();
+    let mut plan = MergePlan::new();
+    plan.stage_write("link.json", b"[1]".to_vec()).unwrap();
+    plan.commit(&target, CommitOptions::default()).unwrap();
+
+    assert_eq!(fs::read(&real).unwrap(), b"[1]");
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    let mode = fs::metadata(&real).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_folder_backup_leaves_an_existing_bak_folder_alone() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("proj");
+    let mine = dir.path().join("proj.bak");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("f.txt"), "old").unwrap();
+    fs::create_dir(&mine).unwrap();
+    fs::write(mine.join("precious.txt"), "keep").unwrap();
+
+    // A trailing slash must not put the backup inside the folder it copies.
+    let archive = Archive::open_validated(target.join("")).unwrap();
+    let mut plan = MergePlan::new();
+    plan.stage_write("f.txt", b"new".to_vec()).unwrap();
+    let result = plan
+        .commit(&archive, CommitOptions { backup: true })
+        .unwrap();
+
+    let backup = dir.path().join("proj.bak-2");
+    assert_eq!(result.backup_path, Some(backup.clone()));
+    assert_eq!(fs::read(backup.join("f.txt")).unwrap(), b"old");
+    assert_eq!(fs::read(mine.join("precious.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn opens_a_zip_with_an_entry_for_its_own_root() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tar.zip");
+    let mut writer = ZipWriter::new(File::create(&path).unwrap());
+    writer
+        .add_directory("./", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .start_file("./a.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"a").unwrap();
+    writer.finish().unwrap();
+
+    assert_eq!(
+        names_and_bytes(&path),
+        [("a.txt".to_owned(), b"a".to_vec())]
+    );
+}
+
+#[test]
+fn a_directory_name_with_content_is_not_a_directory() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("hidden.jar");
+    // The writer adds no data to directories, so rename a file of equal length.
+    create_zip(&path, &[("p/D.class_", b"class bytes")]);
+    let bytes = fs::read(&path).unwrap();
+    let text = bytes
+        .iter()
+        .map(|&byte| byte as char)
+        .collect::<String>()
+        .replace("p/D.class_", "p/D.class/");
+    fs::write(&path, text.chars().map(|c| c as u8).collect::<Vec<_>>()).unwrap();
+
+    let archive = Archive::open_validated(path).unwrap();
+    assert_eq!(archive.entry("p/D.class/").unwrap().kind, EntryKind::Binary);
+    assert_eq!(archive.read_entry("p/D.class/").unwrap(), b"class bytes");
+}
+
+#[test]
+fn an_edit_inside_a_signed_inner_archive_counts_as_touching_a_signature() {
+    let dir = tempdir().unwrap();
+    let inner = dir.path().join("inner.jar");
+    create_zip(
+        &inner,
+        &[
+            // The stray byte must not hide the digest line.
+            ("META-INF/MANIFEST.MF", b"X: \xff\nSHA-256-Digest: aaaa\n"),
+            ("META-INF/APP.SF", b""),
+            ("META-INF/APP.RSA", b""),
+            ("a.txt", b"old"),
+        ],
+    );
+    let path = dir.path().join("t.jar");
+    create_zip(&path, &[("lib/inner.jar", &fs::read(&inner).unwrap())]);
+    let target = Archive::open_validated(path).unwrap();
+    let mut plan = MergePlan::new();
+    plan.stage_write("b.txt", b"b".to_vec()).unwrap();
+    assert!(!plan.touches_signed_archive(&target).unwrap());
+    plan.stage_write("lib/inner.jar!/a.txt", b"new".to_vec())
+        .unwrap();
+    assert!(plan.touches_signed_archive(&target).unwrap());
+}
+
+#[test]
+fn an_inner_archive_that_is_not_a_zip_is_an_error() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.jar");
+    create_zip(&path, &[("lib/x.jar", b"version https://git-lfs")]);
+    let archive = Archive::open_validated(path).unwrap();
+    assert!(matches!(
+        NestedArchiveCache::new()
+            .unwrap()
+            .resolve_archive(&archive, "lib/x.jar"),
+        Err(Error::InvalidArchive(_))
+    ));
 }

@@ -26,4 +26,9 @@ describe("moveHunk", () => {
     expect(t).toBe("1\n2\n3\n");
     expect(s).toBe("1\n3\n");
   });
+
+  it("keeps each file's own line endings", () => {
+    const hunk: Hunk = { targetStart: 2, targetEnd: 1, sourceStart: 2, sourceEnd: 2 };
+    expect(moveHunk("1\r\n3\r\n", "1\n2\n3\n", hunk)).toEqual({ target: "1\r\n2\r\n3\r\n", source: "1\n3\n" });
+  });
 });

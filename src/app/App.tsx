@@ -18,6 +18,7 @@ import {
   closeViewSource as closeViewSourceCommand,
   computeDiff,
   computeNestedDiff,
+  findRebuiltEntries,
   computeViewNestedEntries,
   deepSearch,
   deepSearchViewSource,
@@ -39,6 +40,7 @@ import {
   subscribeSearchProgress,
   subscribeSearchResult,
 } from "@/ipc/events";
+import type { OsOpenPathsPayload } from "@/ipc/types";
 import {
   assetUrl,
   confirmPrompt,
@@ -102,7 +104,7 @@ import { DEFAULT_TREE_WIDTH, PaneResizer } from "@/features/workspace/PaneResize
 import { CommandPalette } from "@/features/shell/CommandPalette";
 import { Frame } from "@/components/ui/frame";
 import { ALL_STATUSES } from "@/lib/status";
-import { ancestorPaths, buildNestedTrees, buildTree, isDirectoryPair, orderedFiles } from "@/lib/tree";
+import { ancestorPaths, buildNestedTrees, buildTree, findPairForFocus, isDirectoryPair, orderedFiles } from "@/lib/tree";
 import { SplashScreen } from "@/features/shell/SplashScreen";
 import { StatusBar, type StatusBarUpdatePrompt } from "@/features/shell/StatusBar";
 import {
@@ -265,7 +267,9 @@ export function App() {
   const [pendingComparePair, setPendingComparePair] = useState<{
     leftPath: string;
     rightPath: string;
+    focus?: string;
   }>();
+  const [pendingFocus, setPendingFocus] = useState<string>();
   const [pendingTempSourceChange, setPendingTempSourceChange] = useState<PendingTempSourceChange>();
   const [discardTempOpen, setDiscardTempOpen] = useState(false);
   const [tempCloseOpen, setTempCloseOpen] = useState(false);
@@ -288,6 +292,7 @@ export function App() {
   const viewRequestGenerationRef = useRef(0);
   const viewDropGenerationRef = useRef(0);
   const compareOpenGenerationRef = useRef<Record<Side, number>>({ left: 0, right: 0 });
+  const compareOpenRequestRef = useRef<Record<Side, number>>({ left: 0, right: 0 });
   const compareDiffGenerationRef = useRef(0);
   const lastFocusKindRef = useRef(classifyFocusTarget(document.activeElement));
   const appliedEngineRef = useRef(engine);
@@ -306,16 +311,18 @@ export function App() {
   const tempControllerCallPendingRef = useRef(false);
   const tempCloseRequestGenerationRef = useRef(0);
   const projectedTempSessionIdRef = useRef<string | undefined>(undefined);
+  const draftOfRef = useRef<ReturnType<typeof useMergeController>["actions"]["draftOf"]>(undefined);
+  const getViewDraft = useCallback((entryPath: string) => draftOfRef.current?.(entryPath), []);
   const freeText = useFreeTextController(setMessage);
   const tempMerge = useTempMergeController();
   const workspace = useWorkspaceController({
     mode,
-    setPairs,
     viewWorkspace,
     setViewWorkspace,
     selectedSearchResult,
     isCurrentViewRequest,
     currentViewRequestGeneration: () => viewRequestGenerationRef.current,
+    getViewDraft,
     onMessage: setMessage,
     fontRemeasureKey: `${preferences.editor.fontFamily}\0${preferences.editor.fontSize}\0${systemFonts
       .map((font) => font.family)
@@ -345,6 +352,7 @@ export function App() {
     inspect,
     inspectViewEntry,
     refreshActiveViewEntry,
+    applySavedViewEdits,
     closeTab,
     focusRelativeTab,
     closeActiveTab,
@@ -368,6 +376,7 @@ export function App() {
     signedSavePrompt,
     suppressSignedWarningForFile,
     staleEdit,
+    saving,
   } = merge.state;
   const {
     setSignedSavePrompt,
@@ -388,7 +397,9 @@ export function App() {
     stageFileSide,
     takeAllTo,
     moveHunkTo,
+    draftOf,
   } = merge.actions;
+  draftOfRef.current = draftOf;
   const stagedEntriesRef = useRef(stagedEntries);
   const stagedCloseRef = useRef({ target: stagedTarget, clear: clearStaged });
   const tempStateRef = useRef({
@@ -569,6 +580,14 @@ export function App() {
     if (source === "manual" && nextState.message) setMessage(nextState.message);
   }, [setCurrentUpdateState]);
 
+  // Installing or restarting ends the process, on Windows without a close request.
+  const confirmUpdateExit = useCallback(async () => {
+    const { session, retryOperation, busy } = tempStateRef.current;
+    if (session || retryOperation || busy) return false;
+    return !stagedCloseRef.current.target
+      || confirmPrompt("Discard unsaved changes and update LCDiff?");
+  }, []);
+
   const installUpdate = useCallback(async () => {
     const currentState = updateStateRef.current;
     setCurrentUpdateState({
@@ -583,14 +602,18 @@ export function App() {
         progress,
         message: progress.finished ? "Installing update..." : updateStateRef.current.message,
       });
-    });
+    }, confirmUpdateExit);
     setCurrentUpdateState(nextState);
     if (nextState.message) setMessage(nextState.message);
-  }, [setCurrentUpdateState]);
+  }, [confirmUpdateExit, setCurrentUpdateState]);
 
   const restartUpdate = useCallback(async () => {
+    if (!(await confirmUpdateExit())) {
+      setMessage("Update not applied yet. Save or discard your unsaved work, then restart.");
+      return;
+    }
     await restartToApplyUpdate();
-  }, []);
+  }, [confirmUpdateExit]);
 
   const openUpdateRelease = useCallback(async () => {
     await openUpdateFallback();
@@ -667,6 +690,26 @@ export function App() {
     if (cancelBackendSearch) void cancelDeepSearchCommand().catch(() => undefined);
   }
 
+  // The tree shows first; classes that were only built again move to "meta only"
+  // once the slower code comparison is done. On failure they stay "modified".
+  const markRebuilt = useCallback(async (nestedPath: string | null, generation: number) => {
+    try {
+      const rebuilt = new Set(await findRebuiltEntries(nestedPath));
+      if (compareDiffGenerationRef.current !== generation || rebuilt.size === 0) return;
+      const mark = (current: ComparePair[]) => current.map((pair) => (
+        pair.status === "different" && rebuilt.has(pair.path)
+          ? { ...pair, status: "differentMetadataOnly" as const }
+          : pair
+      ));
+      if (nestedPath === null) setPairs(mark);
+      else setNestedPairs((current) => (
+        current[nestedPath] ? { ...current, [nestedPath]: mark(current[nestedPath]) } : current
+      ));
+    } catch {
+      // Replaced by a newer comparison, or the sidecar is unavailable.
+    }
+  }, []);
+
   const refreshDiff = useCallback(async () => {
     const generation = compareDiffGenerationRef.current + 1;
     compareDiffGenerationRef.current = generation;
@@ -694,12 +737,13 @@ export function App() {
       if (!isCurrent()) return;
       setPairs(diff.pairs);
       setNestedPairs({});
+      void markRebuilt(null, generation);
     } catch {
       if (!isCurrent()) return;
       setPairs([]);
       setNestedPairs({});
     }
-  }, []);
+  }, [markRebuilt]);
 
   const loadViewPairs = useCallback(async (sourceId: string, nestedPath = VIEW_ROOT_KEY, generation?: number) => {
     const diff = await computeViewNestedEntries(sourceId, nestedPath);
@@ -716,6 +760,7 @@ export function App() {
   }, []);
 
   const expandArchive = useCallback(async (fullPath: string) => {
+    const generation = compareDiffGenerationRef.current;
     try {
       if (mode === "single") {
         if (!activeViewSource) return;
@@ -723,11 +768,13 @@ export function App() {
         return;
       }
       const diff = await computeNestedDiff(fullPath);
+      if (compareDiffGenerationRef.current !== generation) return;
       setNestedPairs((prev) => ({ ...prev, [fullPath]: diff.pairs }));
+      void markRebuilt(fullPath, generation);
     } catch (error) {
-      setMessage(String(error));
+      if (compareDiffGenerationRef.current === generation) setMessage(String(error));
     }
-  }, [activeViewSource, loadViewPairs, mode]);
+  }, [activeViewSource, loadViewPairs, markRebuilt, mode]);
 
   const openViewPath = useCallback(async (
     path: string,
@@ -786,8 +833,6 @@ export function App() {
     confirmed = false,
     tempChangeConfirmed = false,
   ) => {
-    const generation = compareOpenGenerationRef.current[side] + 1;
-    compareOpenGenerationRef.current[side] = generation;
     const tempState = tempStateRef.current;
     const blocked = tempSourceChangeBlockReason(side);
     if (blocked) {
@@ -802,18 +847,27 @@ export function App() {
       setPendingTempSourceChange({ side, path, openTabsConfirmed: confirmed });
       return undefined;
     }
+    if (!confirmed && workspace.openTabsCount > 0) {
+      setPendingComparePair(undefined);
+      setPendingOpen({ side, path });
+      return undefined;
+    }
+    const request = compareOpenRequestRef.current[side] + 1;
+    compareOpenRequestRef.current[side] = request;
+    let generation: number | undefined;
+    // The generation follows what the backend was asked to install: a request that
+    // stops before that must not make the UI drop an open the backend completes.
     const staleOrProtected = () => (
-      compareOpenGenerationRef.current[side] !== generation
+      (generation === undefined
+        ? compareOpenRequestRef.current[side] !== request
+        : compareOpenGenerationRef.current[side] !== generation)
       || tempSourceChangeBlockReason(side) !== undefined
     );
     try {
-      if (!confirmed && workspace.openTabsCount > 0) {
-        setPendingComparePair(undefined);
-        setPendingOpen({ side, path });
-        return undefined;
-      }
       const validatedPath = await validatePath(path);
       if (staleOrProtected()) return undefined;
+      generation = compareOpenGenerationRef.current[side] + 1;
+      compareOpenGenerationRef.current[side] = generation;
       const archive = await openArchive(validatedPath, side);
       if (staleOrProtected()) return undefined;
       searchStreamId.current += 1;
@@ -841,7 +895,22 @@ export function App() {
     leftPath: string,
     rightPath: string,
     confirmed = false,
+    focus?: string,
   ) => {
+    if (tempStateRef.current.session || tempStateRef.current.retryOperation || tempStateRef.current.busy) {
+      setMessage("Discard the temporary target before replacing both Compare sources.");
+      return;
+    }
+    if (!confirmed && workspace.openTabsCount > 0) {
+      setPendingOpen(undefined);
+      setPendingComparePair({ leftPath, rightPath, focus });
+      return;
+    }
+    // Bumped only once the backend is asked, for the same reason as in openPath.
+    compareOpenRequestRef.current = {
+      left: compareOpenRequestRef.current.left + 1,
+      right: compareOpenRequestRef.current.right + 1,
+    };
     const generations = {
       left: compareOpenGenerationRef.current.left + 1,
       right: compareOpenGenerationRef.current.right + 1,
@@ -849,10 +918,6 @@ export function App() {
     compareOpenGenerationRef.current = generations;
     const diffGeneration = compareDiffGenerationRef.current + 1;
     compareDiffGenerationRef.current = diffGeneration;
-    if (tempStateRef.current.session || tempStateRef.current.retryOperation || tempStateRef.current.busy) {
-      setMessage("Discard the temporary target before replacing both Compare sources.");
-      return;
-    }
     const staleOrProtected = () => (
       compareOpenGenerationRef.current.left !== generations.left
       || compareOpenGenerationRef.current.right !== generations.right
@@ -861,11 +926,6 @@ export function App() {
       || tempStateRef.current.retryOperation !== undefined
       || tempStateRef.current.busy !== undefined
     );
-    if (!confirmed && workspace.openTabsCount > 0) {
-      setPendingOpen(undefined);
-      setPendingComparePair({ leftPath, rightPath });
-      return;
-    }
     try {
       const result = await openCompareSources(leftPath, rightPath);
       if (staleOrProtected()) return;
@@ -876,7 +936,9 @@ export function App() {
       setArchives({ left: result.left, right: result.right });
       setPairs(result.diff.pairs);
       setNestedPairs({});
+      void markRebuilt(null, diffGeneration);
       resetWorkspace({ target: "compare" });
+      setPendingFocus(focus);
       setSearchPaths(undefined);
       setSearchResults([]);
       setSelectedSearchResult(undefined);
@@ -885,7 +947,7 @@ export function App() {
       if (staleOrProtected()) return;
       setMessage(String(error));
     }
-  }, [resetWorkspace, workspace.openTabsCount]);
+  }, [markRebuilt, resetWorkspace, workspace.openTabsCount]);
 
   const openTextMode = useCallback(() => {
     if (tempStateRef.current.session || tempStateRef.current.retryOperation) {
@@ -918,7 +980,7 @@ export function App() {
     proceedTextMode();
   }, [resetWorkspace, stagedTarget]);
 
-  const openFromOs = useCallback((path: string) => {
+  const openFromOs = useCallback(({ paths: [path, rightPath, ...rest], focus }: OsOpenPathsPayload) => {
     if (!path) return;
     if (tempStateRef.current.session || tempStateRef.current.retryOperation) {
       setMessage("Discard the temporary target before opening another workspace.");
@@ -928,6 +990,23 @@ export function App() {
       setMessage("File opens are not available in Free text mode.");
       return;
     }
+    const asPair = rightPath !== undefined && rest.length === 0;
+    if (stagedTarget) {
+      setMessage(`Save or clear unsaved changes before opening another ${asPair ? "comparison" : "View source"}.`);
+      return;
+    }
+    if (asPair) {
+      // The entry the last comparison had open is not the one asked for here.
+      compareSelectionRef.current = undefined;
+      viewRequestGenerationRef.current += 1;
+      viewDropGenerationRef.current += 1;
+      if (modeRef.current === "single") clearViewSearchState(cancelableSearchActiveRef.current);
+      modeRef.current = "compare";
+      setMode("compare");
+      setView("workspace");
+      void openDroppedComparePair(path, rightPath, false, focus ?? undefined);
+      return;
+    }
     if (modeRef.current === "compare") {
       resetWorkspace({ preserveState: true });
     }
@@ -935,7 +1014,11 @@ export function App() {
     setMode("single");
     setView("workspace");
     void openViewPath(path);
-  }, [openViewPath, resetWorkspace]);
+  }, [openDroppedComparePair, openViewPath, resetWorkspace, stagedTarget]);
+  // The startup request can be taken only once, so the effect that takes it must
+  // not restart (and drop the answer) whenever `openFromOs` changes.
+  const openFromOsRef = useRef(openFromOs);
+  openFromOsRef.current = openFromOs;
 
   useEffect(() => {
     if (view !== "workspace") return;
@@ -1044,15 +1127,13 @@ export function App() {
     if (!isTauriRuntime()) return;
     let disposed = false;
     void pendingOpenPaths()
-      .then((paths) => {
-        if (!disposed && paths.length > 0) openFromOs(paths[0]);
-      })
+      // Taken from the backend for good, so it opens even if StrictMode remounted.
+      .then((request) => openFromOsRef.current(request))
       .catch((error) => {
         if (!disposed) setMessage(`Open-with handoff failed: ${String(error)}`);
       });
     const unlisten = subscribeOsOpenPaths((payload) => {
-      const [path] = payload.paths;
-      if (path) openFromOs(path);
+      openFromOsRef.current(payload);
       void pendingOpenPaths().catch(() => undefined);
     }, (error) => {
       if (!disposed) setMessage(`Open-with listener failed: ${String(error)}`);
@@ -1061,7 +1142,7 @@ export function App() {
       disposed = true;
       unlisten();
     };
-  }, [openFromOs]);
+  }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1337,6 +1418,19 @@ export function App() {
     }
   }, [mode]);
 
+  // Runs after the new pairs are on screen, so `inspect` works on the new sources.
+  useEffect(() => {
+    if (!pendingFocus || mode !== "compare") return;
+    setPendingFocus(undefined);
+    const pair = findPairForFocus(pairs, pendingFocus);
+    if (!pair) {
+      setMessage(`${pendingFocus} is not in either source, or several entries match it.`);
+      return;
+    }
+    revealStatus(pair.status);
+    void inspect(pair).catch((error) => setMessage(String(error)));
+  }, [mode, pairs, pendingFocus]);
+
   async function refreshViewEntryAfterModeSwitch() {
     // The tab on screen in View, not `selected`: Compare overwrites that with its
     // own pair, and the refresh has to follow the entry the user will come back to.
@@ -1399,7 +1493,7 @@ export function App() {
     content: string,
     model: EntryPreview,
   ) => {
-    if (!guardTempTargetMutation(side)) return Promise.resolve();
+    if (!guardTempTargetMutation(side)) return Promise.resolve(false);
     return stageFileSide(side, entryPath, content, model);
   }, [guardTempTargetMutation, stageFileSide]);
 
@@ -1415,7 +1509,7 @@ export function App() {
       return;
     }
     if (!guardTempTargetMutation(target)) return;
-    moveHunkTo(target);
+    void moveHunkTo(target);
   }, [guardTempTargetMutation, moveHunkTo]);
 
   const guardedUnstage = useCallback((key: string) => {
@@ -1442,6 +1536,7 @@ export function App() {
     const sourceSide = tempCreateSourceSideRef.current;
     if (!sourceSide || !reserveTempControllerCall()) return;
     const targetSide: Side = sourceSide === "left" ? "right" : "left";
+    compareOpenRequestRef.current[targetSide] += 1;
     compareOpenGenerationRef.current[targetSide] += 1;
     void tempMerge.create(sourceSide, creation).finally(() => {
       tempControllerCallPendingRef.current = false;
@@ -1897,10 +1992,14 @@ export function App() {
     setQuery("");
   }
 
+  function revealStatus(status: PairStatus) {
+    setStatusFilter((current) => current.has(status) ? current : new Set(current).add(status));
+  }
+
   function inspectSearchResult(result: SearchResult) {
     const pair = displayedPairs.find((candidate) => candidate.path === result.path);
     if (!pair) return;
-    setStatusFilter((current) => current.has(pair.status) ? current : new Set(current).add(pair.status));
+    revealStatus(pair.status);
     setSelectedSearchResult(result);
     setSearchOpen(false);
     void inspect(pair);
@@ -1966,6 +2065,7 @@ export function App() {
     openPath,
     loadViewPairs,
     inspectViewEntry,
+    applySavedViewEdits,
   };
 
   const baseName = (p?: string) => (p ? p.split("/").pop() || undefined : undefined);
@@ -2238,6 +2338,11 @@ export function App() {
       mode={mode}
       selected={selected}
       preview={preview}
+      drafts={mode === "compare" && selected ? {
+        left: draftOf(selected.path, "left"),
+        right: draftOf(selected.path, "right"),
+      } : undefined}
+      saving={saving}
       preferences={preferences}
       effectiveColorPattern={activeColorPattern}
       ignoreTrimWhitespace={ignoreTrimWhitespace}
@@ -2707,7 +2812,7 @@ export function App() {
                 const pair = pendingComparePair;
                 setPendingOpen(undefined);
                 setPendingComparePair(undefined);
-                if (pair) void openDroppedComparePair(pair.leftPath, pair.rightPath, true);
+                if (pair) void openDroppedComparePair(pair.leftPath, pair.rightPath, true, pair.focus);
                 else if (target) void openPath(target.side, target.path, true);
               }}
             >

@@ -24,6 +24,14 @@ pub enum Error {
     InvalidEntryPath(String),
     #[error("duplicate normalized archive entry path: {0}")]
     DuplicateEntryPath(String),
+    #[error("archive entry is too large to read: {0}")]
+    EntryTooLarge(String),
+    #[error("{0} is a single file, not an archive; it can only be replaced by the same file")]
+    SingleFileTarget(PathBuf),
+    #[error("refusing to write through a symbolic link: {0}")]
+    SymlinkInTarget(PathBuf),
+    #[error("{0} would overwrite a file whose name differs only by case")]
+    NameCollision(String),
     #[error("target archive changed since it was opened: {0}")]
     ArchiveChanged(PathBuf),
     #[error("cannot commit an empty merge plan")]

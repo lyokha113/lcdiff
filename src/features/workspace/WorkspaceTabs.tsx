@@ -6,7 +6,7 @@ import { statusPresentation } from "@/lib/status";
 function basename(path: string) {
   const clean = path.endsWith("/") ? path.slice(0, -1) : path;
   const tail = clean.split("/").pop() ?? clean;
-  return tail.split("!/").pop() ?? tail;
+  return (tail.split("!/").pop() ?? tail) + path.slice(clean.length);
 }
 
 export interface WorkspaceTabDescriptor {

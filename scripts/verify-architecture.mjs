@@ -12,6 +12,7 @@ const backendCommandNames = [
   'open_compare_sources',
   'compute_diff',
   'compute_nested_diff',
+  'find_rebuilt_entries',
   'open_view_source',
   'list_view_sources',
   'read_entry',

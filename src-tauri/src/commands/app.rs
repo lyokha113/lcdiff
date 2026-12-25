@@ -5,6 +5,7 @@ use tauri::State;
 
 use crate::{
     PlatformHints,
+    events::OsOpenPathsPayload,
     state::SharedState,
     system_fonts::{SystemFont, list_system_fonts_native},
 };
@@ -47,7 +48,9 @@ pub(crate) fn platform_hints_from(
 }
 
 #[tauri::command]
-pub(crate) fn pending_open_paths(state: State<'_, SharedState>) -> Result<Vec<String>, String> {
+pub(crate) fn pending_open_paths(
+    state: State<'_, SharedState>,
+) -> Result<OsOpenPathsPayload, String> {
     let mut state = state
         .lock()
         .map_err(|_| "state lock is poisoned".to_owned())?;

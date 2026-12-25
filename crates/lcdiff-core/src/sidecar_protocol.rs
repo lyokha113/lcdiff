@@ -23,6 +23,7 @@ pub enum SidecarAction {
     Ping,
     Decompile,
     Disassemble,
+    CodeHash,
     Cancel,
 }
 

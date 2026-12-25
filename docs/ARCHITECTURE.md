@@ -21,7 +21,7 @@ native menu / single instance / OS open
 ```
 
 `lcdiff-core` remains the Tauri-free domain crate. It owns archive metadata,
-normalized entries, CRC diff, class constant-pool search, nested extraction,
+normalized entries, byte-exact diff, class constant-pool search, nested extraction,
 staged original bytes, and atomic save/backup semantics. The desktop host and
 frontend are adapters. Decompiled Java is a view only and never enters merge
 writes.
@@ -33,7 +33,9 @@ writes.
 ```text
 src-tauri/src/
   main.rs                 binary entrypoint; calls lcdiff_desktop::run()
-  lib.rs                  plugins, setup, handler registration and run loop
+  cli.rs                  terminal commands (`diff`, `--help`, `--version`) and the diff report
+  code_compare.rs         rebuilt-or-changed verdict for class and archive pairs
+  lib.rs                  terminal command dispatch, plugins, setup, handler registration and run loop
   state.rs                AppState storage and lifecycle invariants
   events.rs               four stable event names, payloads and emit helpers
   menu.rs                 menu, accelerators, single instance and OS-open handoff
@@ -49,7 +51,7 @@ src-tauri/src/
   system_fonts.rs         blocking native font enumeration
 ```
 
-`lib.rs` preserves the ordered 38-command handler list and constructs the
+`lib.rs` preserves the ordered 39-command handler list and constructs the
 existing single `Arc<Mutex<AppState>>`. `state.rs` stores archives, per-source
 nested caches, View sources, merge plans, sidecar workers, cancellation
 generations, engine selection, and pending open paths. Command modules own
@@ -64,7 +66,7 @@ src/
   app/App.tsx             composition and cross-feature lifecycle wiring
   ipc/
     types.ts              exact Rust wire DTOs and event payloads
-    commands.ts           typed wrappers for the 38 stable commands
+    commands.ts           typed wrappers for the 39 stable commands
     events.ts             typed subscriptions and unlisten ownership
     platform.ts           dialog/window/drop/asset adapters
     updater.ts            app/updater/process/opener adapters
@@ -233,6 +235,39 @@ packaging where supported.
   then `apply_temp_merge`. A conflict decision of `skip` leaves the target
   entry's original bytes unchanged. `save_temp_target_as` exports explicitly,
   while `discard_temp_target` removes only the owned temporary workspace.
+- `find_rebuilt_entries` runs after a diff is on screen and moves pairs with equal
+  code to `differentMetadataOnly`. Equality is the sidecar's `codeHash`: ASM text
+  without debug data and stack map frames, plus `-parameters` names and the bytes of
+  attributes ASM does not know. Frames are skipped because reading them adds labels
+  that depend on constant pool order. A new root comparison cancels the
+  running job, and an unreadable entry stays "modified".
+- `lcdiff diff` runs before Tauri starts and shares the same verdict. It fails when
+  the sidecar is unavailable instead of reporting every class as changed.
+- Vineflower receives a class together with its `Name$*.class` entries; given the
+  outer class alone it prints `new 1(this)` for an anonymous class.
+- An OS-open request is `{ paths, focus }`. Exactly two paths open Compare, anything
+  else opens the first path in View. A later request replaces a pending one, so two
+  single opens never look like a pair.
+- Size and CRC only rule pairs out. Pairs with equal size and CRC are still compared
+  byte by byte, because a CRC is easy to forge. One entry is read up to 1 GiB
+  whatever size its header claims, and the CLI follows eight levels of archives.
+- A save copies untouched entries as stored and keeps the script in front of an
+  executable JAR, the archive comment, links, and file permissions. New inner
+  archives are stored uncompressed, which Java needs to read them in place.
+- A folder save checks every path before the first write. It refuses links and names
+  that differ from an existing file only by case. A folder backup takes the first
+  free name (`<folder>.bak`, `<folder>.bak-2`, ...); an archive or file backup
+  replaces the previous `.bak`.
+- A signature counts as broken when the edited archive or a JAR inside it on the
+  staged path is signed.
+- Each open takes a ticket for its side. When a newer open has started, the older one
+  fails with "superseded by a newer open" instead of replacing what is on screen.
+- The Quit menu item closes the main window, so the unsaved-changes prompt also
+  covers Quit. Quitting from the Dock or by an Apple event ends the process directly.
+- Extracted inner archives live in one folder per process, and each sidecar has its
+  own temporary folder. Both are removed at exit without taking the state lock.
+- Only frames are written to the sidecar's standard output; everything a library
+  prints goes to standard error.
 - Java 17 resource lookup, framed JSON, the 30-second watchdog, one
   restart/retry, 128 MiB shared response cache, warm start, and separate
   interactive/prefetch/deep-search workers remain unchanged.

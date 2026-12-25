@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 use tauri::Manager;
 
 mod archive_access;
+mod cli;
+mod code_compare;
 mod commands;
 mod events;
 #[cfg(test)]
@@ -23,8 +25,8 @@ use commands::{
     apply_temp_merge, cancel_deep_search, clear_staged, close_view_source, commit_merge,
     commit_view, compute_diff, compute_nested_diff, compute_view_nested_entries,
     create_temp_target, deep_search, deep_search_view_source, disassemble, disassemble_view_entry,
-    discard_temp_target, list_system_fonts, list_view_sources, open_archive, open_compare_sources,
-    open_view_source, pending_open_paths, platform_hints, prefetch_siblings,
+    discard_temp_target, find_rebuilt_entries, list_system_fonts, list_view_sources, open_archive,
+    open_compare_sources, open_view_source, pending_open_paths, platform_hints, prefetch_siblings,
     preview_merge_all_conflicts, read_entry, read_text_file, read_view_entry, save_temp_target_as,
     search, search_view_source, set_engine, stage_copy, stage_temp_merge_all, stage_view_write,
     stage_write, unstage, unstage_view_write, validate_path,
@@ -36,7 +38,7 @@ use commands::{
     read_text_file_from_path, search_archive, side_entry_preview, view_entry_preview,
 };
 use menu::{
-    handle_menu_event, handle_run_event, install_app_menu, open_paths_from_args, path_strings,
+    handle_menu_event, handle_run_event, install_app_menu, open_paths_from_args,
     startup_open_paths, store_and_emit_open_paths,
 };
 #[cfg(test)]
@@ -146,9 +148,25 @@ impl SearchHit {
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    let package = context.package_info();
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let resource_dir =
+        || tauri::utils::platform::resource_dir(package, &tauri::Env::default()).ok();
+    if let Some(code) = cli::run(&args, &package.version.to_string(), resource_dir) {
+        lcdiff_core::remove_extracted_archives();
+        std::process::exit(code);
+    }
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            store_and_emit_open_paths(app, open_paths_from_args(args));
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            store_and_emit_open_paths(app, open_paths_from_args(args, cwd.as_ref()));
+            if let Some(window) = app.get_webview_window("main") {
+                window.unminimize().ok();
+                window.set_focus().ok();
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -157,7 +175,7 @@ pub fn run() {
         .setup(|app| {
             install_app_menu(app)?;
             let mut state = AppState::new(app.path().resource_dir().ok());
-            state.push_pending_open_paths(path_strings(startup_open_paths()));
+            state.push_pending_open_paths(startup_open_paths());
             let sidecar = Arc::clone(&state.sidecar);
             let sidecar_shutdowns = state.sidecar_shutdowns();
             std::thread::spawn(move || {
@@ -178,6 +196,7 @@ pub fn run() {
             open_compare_sources,
             compute_diff,
             compute_nested_diff,
+            find_rebuilt_entries,
             open_view_source,
             list_view_sources,
             read_entry,
@@ -210,7 +229,7 @@ pub fn run() {
             save_temp_target_as,
             discard_temp_target
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building LCDiff")
         .run(handle_run_event);
 }
@@ -236,7 +255,10 @@ mod tests {
         open_archive_from_path, open_compare_archives_from_paths, open_view_archive_from_path,
     };
     use super::events::AppActionPayload;
-    use super::menu::{MENU_ACTIONS, close_window_placement, store_and_emit_open_paths};
+    use super::events::OsOpenPathsPayload;
+    use super::menu::{
+        MENU_ACTIONS, close_window_placement, open_paths_from_args, store_and_emit_open_paths,
+    };
     #[cfg(not(target_os = "macos"))]
     use super::menu::{build_app_menu, install_app_menu};
     use super::sidecar_process::sidecar_clients_share_cache;
@@ -576,16 +598,51 @@ mod tests {
     #[test]
     fn app_state_drains_pending_open_paths_before_accepting_more() {
         let mut state = AppState::new(None);
-        state.push_pending_open_paths(vec!["left.jar".to_owned(), "right.jar".to_owned()]);
-
+        let request = |paths: &[&str]| OsOpenPathsPayload {
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            focus: None,
+        };
+        state.push_pending_open_paths(request(&["left.jar", "right.jar"]));
         assert_eq!(
             state.take_pending_open_paths(),
-            ["left.jar".to_owned(), "right.jar".to_owned()]
+            request(&["left.jar", "right.jar"])
         );
-        assert!(state.take_pending_open_paths().is_empty());
+        assert!(state.take_pending_open_paths().paths.is_empty());
 
-        state.push_pending_open_paths(vec!["later.jar".to_owned()]);
-        assert_eq!(state.take_pending_open_paths(), ["later.jar".to_owned()]);
+        // Two single opens are not a pair to compare.
+        state.push_pending_open_paths(request(&["first.jar"]));
+        state.push_pending_open_paths(request(&["later.jar"]));
+        state.push_pending_open_paths(request(&[]));
+        assert_eq!(state.take_pending_open_paths(), request(&["later.jar"]));
+    }
+
+    #[test]
+    fn launch_arguments_resolve_paths_and_focus() {
+        let args = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let cwd = tempdir().expect("temp dir");
+        let request = open_paths_from_args(
+            args(&["lcdiff", "a.jar", "--focus", "com.x.Foo", "lib/b.jar", "-x"]),
+            cwd.path(),
+        );
+        assert_eq!(
+            request.paths,
+            [
+                cwd.path().join("a.jar").display().to_string(),
+                cwd.path().join("lib/b.jar").display().to_string(),
+            ]
+        );
+        assert_eq!(request.focus.as_deref(), Some("com.x.Foo"));
+
+        let request = open_paths_from_args(args(&["lcdiff", "."]), cwd.path());
+        assert!(!request.paths[0].ends_with('.'), "{:?}", request.paths);
+
+        let absolute = cwd.path().join("c.jar").display().to_string();
+        let request = open_paths_from_args(
+            args(&["lcdiff", &absolute, "--focus=Foo"]),
+            Path::new("/elsewhere"),
+        );
+        assert_eq!(request.paths, [absolute]);
+        assert_eq!(request.focus.as_deref(), Some("Foo"));
     }
 
     #[test]
@@ -717,9 +774,11 @@ mod tests {
         let after = Archive::open(root.to_string_lossy()).expect("reopen");
         assert_eq!(after.read_entry("a.txt").expect("read a"), b"compare again");
         assert_eq!(after.read_entry("b.txt").expect("read b"), b"from view");
-        let inner =
-            Archive::open(root.join("lib.jar").to_string_lossy()).expect("open inner");
-        assert_eq!(inner.read_entry("x.txt").expect("read x"), b"nested from compare");
+        let inner = Archive::open(root.join("lib.jar").to_string_lossy()).expect("open inner");
+        assert_eq!(
+            inner.read_entry("x.txt").expect("read x"),
+            b"nested from compare"
+        );
     }
 
     #[test]
@@ -1006,15 +1065,14 @@ mod tests {
                 .take_pending_open_paths();
             sender.send(paths).expect("send observed paths");
         });
-        let left = PathBuf::from("left.jar");
-        let right = PathBuf::from("right.jar");
+        let request = OsOpenPathsPayload {
+            paths: vec!["left.jar".to_owned(), "right.jar".to_owned()],
+            focus: Some("com.x.Foo".to_owned()),
+        };
 
-        store_and_emit_open_paths(app.handle(), vec![left, right]);
+        store_and_emit_open_paths(app.handle(), request.clone());
 
-        assert_eq!(
-            receiver.recv().expect("os-open-paths event"),
-            ["left.jar".to_owned(), "right.jar".to_owned()]
-        );
+        assert_eq!(receiver.recv().expect("os-open-paths event"), request);
     }
 
     #[test]
@@ -1495,6 +1553,110 @@ mod tests {
         let result = state.commit_merge(Side::Right, false, true).unwrap();
         assert!(result.signature_invalidated);
         assert!(state.plan(Side::Right).is_empty());
+    }
+
+    #[test]
+    fn an_edit_inside_a_signed_inner_jar_requires_confirmation() {
+        let dir = tempdir().unwrap();
+        let inner = dir.path().join("inner.jar");
+        let left = dir.path().join("left.jar");
+        let right = dir.path().join("right.jar");
+        create_zip(
+            &inner,
+            &[
+                ("META-INF/MANIFEST.MF", b"SHA-256-Digest: abc\n"),
+                ("META-INF/APP.SF", b"signature"),
+                ("META-INF/APP.RSA", b"signature block"),
+                ("a.txt", b"old"),
+            ],
+        );
+        create_zip(&left, &[("a.txt", b"left")]);
+        create_zip(
+            &right,
+            &[("lib/inner.jar", &std::fs::read(&inner).unwrap())],
+        );
+        let mut state = AppState::default();
+        load_archive_through_production(&mut state, left.to_str().unwrap(), Side::Left).unwrap();
+        load_archive_through_production(&mut state, right.to_str().unwrap(), Side::Right).unwrap();
+        state
+            .plan_mut(Side::Right)
+            .stage_write("lib/inner.jar!/a.txt", b"new".to_vec())
+            .unwrap();
+
+        assert_eq!(
+            state.commit_merge(Side::Right, false, false).unwrap_err(),
+            "signed archive confirmation is required before save"
+        );
+        assert!(
+            state
+                .commit_merge(Side::Right, false, true)
+                .unwrap()
+                .signature_invalidated
+        );
+    }
+
+    #[test]
+    fn a_slow_open_cannot_replace_a_newer_one() {
+        let mut state = AppState::default();
+        let slow = state.begin_open(&[Side::Left]);
+        let other_side = state.begin_open(&[Side::Right]);
+        let newer = state.begin_open(&[Side::Left, Side::Right]);
+
+        for (sides, tickets) in [(&[Side::Left][..], slow), (&[Side::Right][..], other_side)] {
+            assert!(
+                state
+                    .ensure_latest_open(sides, tickets)
+                    .unwrap_err()
+                    .contains("superseded by a newer open")
+            );
+        }
+        state
+            .ensure_latest_open(&[Side::Left, Side::Right], newer)
+            .unwrap();
+        // An open on one side does not disturb the other.
+        let left = state.begin_open(&[Side::Left]);
+        state.begin_open(&[Side::Right]);
+        state.ensure_latest_open(&[Side::Left], left).unwrap();
+    }
+
+    #[test]
+    fn a_single_file_target_refuses_a_class_from_a_jar_when_it_is_staged() {
+        let dir = tempdir().unwrap();
+        let left = dir.path().join("left.jar");
+        let right = dir.path().join("notes.txt");
+        create_zip(&left, &[("pkg/A.class", b"left"), ("notes.txt", b"new")]);
+        std::fs::write(&right, "mine").unwrap();
+        let mut state = AppState::default();
+        load_archive_through_production(&mut state, left.to_str().unwrap(), Side::Left).unwrap();
+        load_archive_through_production(&mut state, right.to_str().unwrap(), Side::Right).unwrap();
+
+        assert!(
+            state
+                .stage_copy(Side::Left, Side::Right, "pkg/A.class")
+                .is_err()
+        );
+        assert!(state.plan(Side::Right).is_empty());
+        state
+            .stage_copy(Side::Left, Side::Right, "notes.txt")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_keeps_the_permissions_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, state, _) = staged_temp_merge_for_apply();
+        let destination = dir.path().join("existing.jar");
+        std::fs::write(&destination, "old").unwrap();
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600)).unwrap();
+        save_temp_target_as(&state, destination.clone()).unwrap();
+        assert_ne!(std::fs::read(&destination).unwrap(), b"old");
+        let mode = std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -4949,7 +5111,7 @@ mod tests {
         )?;
         let prepared = prepare_compare_archives(left, right)?;
         let (left_summary, right_summary, displaced) =
-            install_prepared_compare_archives(state, prepared)?;
+            install_prepared_compare_archives(state, prepared, [0; 2])?;
         drop(displaced);
         Ok((left_summary, right_summary, diff))
     }
@@ -5082,7 +5244,8 @@ mod tests {
         )
         .unwrap();
 
-        let (left, right, displaced) = install_prepared_compare_archives(&state, prepared).unwrap();
+        let (left, right, displaced) =
+            install_prepared_compare_archives(&state, prepared, [0; 2]).unwrap();
 
         assert!(state.try_lock().is_ok(), "state lock must be released");
         assert_eq!(left.path, new_left.display().to_string());

@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     hash::{Hash, Hasher},
     io::{BufReader, BufWriter},
     path::PathBuf,
@@ -14,6 +16,7 @@ use lcdiff_core::{
     DecompileEngine, DecompileOptions, SidecarAction, SidecarRequest, SidecarResponse, read_frame,
     write_frame,
 };
+use tempfile::TempDir;
 
 pub struct SidecarClient {
     child: Option<SidecarProcess>,
@@ -36,7 +39,8 @@ pub(crate) struct SidecarShutdown {
 
 #[derive(Default)]
 struct SidecarLifecycle {
-    child: Option<Child>,
+    // The folder is the child's temp folder: a killed child cannot clean up.
+    child: Option<(Child, TempDir)>,
     closed: bool,
 }
 
@@ -50,10 +54,7 @@ impl SidecarShutdown {
             lifecycle.closed = true;
             lifecycle.child.take()
         };
-        if let Some(mut child) = child {
-            child.kill().ok();
-            child.wait().ok();
-        }
+        end(child);
     }
 
     fn stop(&self) {
@@ -63,25 +64,28 @@ impl SidecarShutdown {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .child
             .take();
-        if let Some(mut child) = child {
-            child.kill().ok();
-            child.wait().ok();
-        }
+        end(child);
     }
 
-    fn register(&self, mut child: Child) -> Result<(), String> {
+    fn register(&self, child: Child, temp_dir: TempDir) -> Result<(), String> {
         let mut lifecycle = self
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !lifecycle.closed {
-            lifecycle.child = Some(child);
+            lifecycle.child = Some((child, temp_dir));
             return Ok(());
         }
         drop(lifecycle);
+        end(Some((child, temp_dir)));
+        Err("sidecar is shutting down".to_owned())
+    }
+}
+
+fn end(child: Option<(Child, TempDir)>) {
+    if let Some((mut child, _temp_dir)) = child {
         child.kill().ok();
         child.wait().ok();
-        Err("sidecar is shutting down".to_owned())
     }
 }
 
@@ -148,6 +152,7 @@ impl SidecarClient {
         self.request(
             SidecarAction::Decompile,
             Some(engine),
+            DecompileOptions::default(),
             archive_path,
             entry_path,
         )
@@ -179,7 +184,47 @@ impl SidecarClient {
         archive_path: String,
         entry_path: String,
     ) -> Result<String, String> {
-        self.request(SidecarAction::Disassemble, None, archive_path, entry_path)
+        self.request(
+            SidecarAction::Disassemble,
+            None,
+            DecompileOptions::default(),
+            archive_path,
+            entry_path,
+        )
+    }
+
+    /// Bytecode without line numbers and other debug data.
+    pub fn disassemble_code(
+        &mut self,
+        archive_path: String,
+        entry_path: String,
+    ) -> Result<String, String> {
+        let options = DecompileOptions {
+            show_line_numbers: Some(false),
+            ..DecompileOptions::default()
+        };
+        self.request(
+            SidecarAction::Disassemble,
+            None,
+            options,
+            archive_path,
+            entry_path,
+        )
+    }
+
+    /// Hash of the class code without debug data; equal for two builds of one source.
+    pub fn code_hash(
+        &mut self,
+        archive_path: String,
+        entry_path: String,
+    ) -> Result<String, String> {
+        self.request(
+            SidecarAction::CodeHash,
+            None,
+            DecompileOptions::default(),
+            archive_path,
+            entry_path,
+        )
     }
 
     pub fn cancel_current_request(&mut self) {
@@ -199,10 +244,10 @@ impl SidecarClient {
         &mut self,
         action: SidecarAction,
         engine: Option<DecompileEngine>,
+        options: DecompileOptions,
         archive_path: String,
         entry_path: String,
     ) -> Result<String, String> {
-        let options = DecompileOptions::default();
         let cache_key = cache_key(action, engine, &options, &archive_path, &entry_path)?;
         if let Some(source) = self
             .cache
@@ -290,8 +335,15 @@ impl SidecarClient {
                 jar.display()
             ));
         }
+        let temp_dir = tempfile::Builder::new()
+            .prefix("lcdiff-sidecar-")
+            .tempdir()
+            .map_err(|error| format!("cannot create a temporary folder: {error}"))?;
+        let mut temp_option = OsString::from("-Djava.io.tmpdir=");
+        temp_option.push(temp_dir.path());
         let mut process = Command::new(java_executable(self.resource_dir.as_deref()));
         process
+            .arg(temp_option)
             .arg("-jar")
             .arg(&jar)
             .stdin(Stdio::piped())
@@ -306,7 +358,7 @@ impl SidecarClient {
             .stdout
             .take()
             .ok_or("sidecar stdout is unavailable")?;
-        self.shutdown.register(process)?;
+        self.shutdown.register(process, temp_dir)?;
         self.child = Some(SidecarProcess {
             stdin: BufWriter::new(stdin),
             stdout: Some(BufReader::new(stdout)),
@@ -403,7 +455,12 @@ fn cache_key(
     archive_path: &str,
     entry_path: &str,
 ) -> Result<String, String> {
-    let metadata = fs::metadata(archive_path).map_err(|error| error.to_string())?;
+    let mut metadata = fs::metadata(archive_path).map_err(|error| error.to_string())?;
+    if metadata.is_dir() {
+        // Editing a file does not change the date of the folder it is in.
+        metadata = fs::metadata(std::path::Path::new(archive_path).join(entry_path))
+            .map_err(|error| error.to_string())?;
+    }
     let canonical_path =
         fs::canonicalize(archive_path).unwrap_or_else(|_| PathBuf::from(archive_path));
     let modified = metadata
@@ -428,7 +485,7 @@ fn engine_version(action: SidecarAction, engine: Option<DecompileEngine>) -> &'s
         (SidecarAction::Decompile, Some(DecompileEngine::JdCore)) => "jd-core-1.3.3",
         (SidecarAction::Decompile, Some(DecompileEngine::JdCoreV0)) => "jd-core-v0-0.8.29",
         (SidecarAction::Decompile, Some(DecompileEngine::Vineflower)) => "vineflower-1.12.0",
-        (SidecarAction::Disassemble, _) => "asm-9.10.1",
+        (SidecarAction::Disassemble | SidecarAction::CodeHash, _) => "asm-9.10.1",
         _ => "control-v1",
     }
 }
@@ -510,7 +567,10 @@ mod tests {
         let pid = process.id();
         let stdin = process.stdin.take().unwrap();
         let stdout = process.stdout.take().unwrap();
-        client.shutdown.register(process).unwrap();
+        client
+            .shutdown
+            .register(process, tempdir().unwrap())
+            .unwrap();
         client.child = Some(SidecarProcess {
             stdin: std::io::BufWriter::new(stdin),
             stdout: Some(std::io::BufReader::new(stdout)),
@@ -715,7 +775,7 @@ mod tests {
 
         shutdown.shutdown();
         assert_eq!(
-            shutdown.register(process).unwrap_err(),
+            shutdown.register(process, tempdir().unwrap()).unwrap_err(),
             "sidecar is shutting down"
         );
 

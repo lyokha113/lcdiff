@@ -18,6 +18,13 @@ export function stagingEntryPath(key: string): string {
   return key.replace(SIDE_PREFIX, "");
 }
 
+// Monaco drops a BOM and rewrites mixed line endings when it loads a file, and the
+// backend puts the original ones back on save, so neither counts as an edit.
+export function sameText(left: string, right: string): boolean {
+  const normalize = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  return left === right || normalize(left) === normalize(right);
+}
+
 export function beginStagingOperation(owner: StagingGenerationOwner): number {
   owner.current += 1;
   return owner.current;

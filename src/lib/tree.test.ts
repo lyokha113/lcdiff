@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ancestorPaths, buildNestedTrees, buildTree, isArchiveKind, isDirectoryPair, orderedFiles, type TreeFolder, type TreeFile } from "@/lib/tree";
+import { ancestorPaths, buildNestedTrees, buildTree, findPairForFocus, isArchiveKind, isDirectoryPair, orderedFiles, type TreeFolder, type TreeFile } from "@/lib/tree";
 import type { ComparePair } from "@/lib/types";
 
 const pairs: ComparePair[] = [
@@ -174,6 +174,13 @@ describe("isDirectoryPair", () => {
     expect(isDirectoryPair({ path: "a/b", status: "onlyLeft", left: { path: "a/b", kind: "directory" } })).toBe(true);
     expect(isDirectoryPair({ path: "a/b.txt", status: "onlyLeft", left: { path: "a/b.txt", kind: "text" } })).toBe(false);
   });
+
+  it("shows an entry with data whose name ends in a slash as a file", () => {
+    const entry = { path: "p/D.class/", kind: "binary" as const };
+    const [folder] = buildTree([{ path: entry.path, status: "onlyRight", right: entry }]);
+    expect(folder).toMatchObject({ kind: "folder", path: "p", hasRight: true });
+    expect((folder as TreeFolder).children).toMatchObject([{ kind: "file", name: "D.class/", path: "p/D.class/" }]);
+  });
 });
 
 describe("isArchiveKind", () => {
@@ -207,5 +214,21 @@ describe("ancestorPaths", () => {
   it("lists the folders and archives above an entry", () => {
     expect(ancestorPaths("top.txt")).toEqual([]);
     expect(ancestorPaths("lib/a.jar!/org/x.txt")).toEqual(["lib", "lib/a.jar", "lib/a.jar!/org"]);
+  });
+});
+
+describe("findPairForFocus", () => {
+  const at = (path: string): ComparePair => ({ path, status: "different" });
+  const candidates = [at("com/x/Foo.class"), at("com/y/Foo.class"), at("com/x/Bar.class"), at("Baz.class"), at("com/x/Baz.class"), at("conf/app.properties")];
+  it.each([
+    ["com.x.Foo", "com/x/Foo.class"],
+    ["com/x/Foo.class", "com/x/Foo.class"],
+    ["Bar", "com/x/Bar.class"],
+    ["Baz", "Baz.class"],
+    ["conf/app.properties", "conf/app.properties"],
+    ["Foo", undefined],
+    ["Missing", undefined],
+  ])("finds %s", (focus, path) => {
+    expect(findPairForFocus(candidates, focus)?.path).toBe(path);
   });
 });

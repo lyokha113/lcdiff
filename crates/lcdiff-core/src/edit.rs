@@ -80,7 +80,9 @@ pub fn editable_text(entry: &ArchiveEntry, bytes: &[u8]) -> bool {
 pub fn detect_encoding(bytes: &[u8]) -> EntryEncoding {
     let bom = bytes.starts_with(UTF8_BOM);
     let body = strip_bom(bytes);
-    let line_ending = if body.windows(2).any(|window| window == b"\r\n") {
+    let crlf = body.windows(2).filter(|pair| pair == b"\r\n").count();
+    let newlines = body.iter().filter(|&&byte| byte == b'\n').count();
+    let line_ending = if crlf > newlines - crlf {
         LineEnding::Crlf
     } else {
         LineEnding::Lf
@@ -91,6 +93,12 @@ pub fn detect_encoding(bytes: &[u8]) -> EntryEncoding {
 /// Encode edited content (Monaco emits LF newlines) back to the detected
 /// encoding: re-apply CRLF if the original used it, and re-prepend the BOM.
 pub fn encode_text(content: &str, encoding: &EntryEncoding) -> Vec<u8> {
+    // The editor may hand the original BOM back as text; it is written once below.
+    let content = if encoding.bom {
+        content.trim_start_matches('\u{feff}')
+    } else {
+        content
+    };
     let normalized = content.replace("\r\n", "\n");
     let body = match encoding.line_ending {
         LineEnding::Lf => normalized,
@@ -195,6 +203,21 @@ mod tests {
             line_ending: LineEnding::Crlf,
         };
         assert_eq!(encode_text("a\nb", &enc), b"\xEF\xBB\xBFa\r\nb".to_vec());
+    }
+
+    #[test]
+    fn encode_writes_one_bom_when_the_editor_returns_it() {
+        let enc = detect_encoding(b"\xEF\xBB\xBFa");
+        assert_eq!(encode_text("\u{feff}b", &enc), b"\xEF\xBB\xBFb".to_vec());
+    }
+
+    #[test]
+    fn detect_uses_the_most_common_line_ending() {
+        assert_eq!(detect_encoding(b"a\nb\nc\r\n").line_ending, LineEnding::Lf);
+        assert_eq!(
+            detect_encoding(b"a\r\nb\r\nc\n").line_ending,
+            LineEnding::Crlf
+        );
     }
 
     #[test]

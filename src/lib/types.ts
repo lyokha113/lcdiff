@@ -3,6 +3,8 @@ export type StagedKind = "copy" | "edit";
 export interface StagedEntry {
   side: Side;
   kind: StagedKind;
+  /** Unsaved text of an edit; the editor shows it again when the entry is reopened. */
+  content?: string;
 }
 export type PairStatus = "onlyLeft" | "onlyRight" | "identical" | "different" | "differentMetadataOnly";
 export type EntryKind = "directory" | "class" | "text" | "archive" | "binary";

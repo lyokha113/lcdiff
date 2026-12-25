@@ -57,6 +57,8 @@ source its own entry workspace.
 | Java decompilation | Read-only Java through Vineflower, CFR, JD-Core, or JD-Core v0, with ASM Textifier bytecode as a separate view. |
 | Monaco diff workspace | Source, bytecode, and text diffs with tabs, line navigation, **All / Differences** line display, whitespace controls, font settings, and compact layouts. Differences keeps local context and lets Monaco reveal collapsed unchanged regions on demand. |
 | Fast navigation | Command palette for files and commands (`Cmd/Ctrl+K`), previous/next file stepping, arrow-key movement in the tree, and a resizable divider between tree and diff. |
+| Rebuild detection | Classes that differ only in line numbers and other debug data move to **meta only** by themselves, and so do nested JARs that contain nothing but such classes and build metadata. |
+| Command line | `lcdiff diff` prints what really changed between two JARs or folders of JARs, as text or JSON; `lcdiff <left> <right> --focus <class>` opens Compare on that class. |
 | Binary inspection | Size, CRC, SHA-256, metadata, and hex previews when an entry is not safely renderable as text. |
 | Deep search | Path, text, constant-pool, and optional decompiled-source search with cancellable background work and clickable results. |
 | Safe staged merge | Copy selected entries or hunks between sides, review pending changes, then save atomically with optional backups. For cumulative work, create a session-only temporary target from an empty archive or a copy of one source, merge replacement sources into it, then explicitly save or discard it. |
@@ -70,7 +72,7 @@ source its own entry workspace.
 - Archive merges copy original entry bytes.
 - Changes are staged before save.
 - A temporary merge target is session-only until **Save temp as**; **Discard temp** removes only that temporary workspace.
-- Saves are atomic and can preserve a `.bak` backup.
+- Saves are atomic and can preserve a `.bak` backup. A folder backup never replaces an existing `.bak` folder.
 - Signed archives and destructive transitions require confirmation.
 
 ## Install
@@ -84,11 +86,11 @@ Download `LCDiff-<version>-aarch64.dmg`, open it, and move LCDiff to
 Applications.
 
 LCDiff is currently distributed without Apple Developer ID notarization. If
-macOS reports that the app is damaged, download the matching release helper and
-run:
+macOS reports that the app is damaged, close LCDiff, download the matching
+release helper, and run it on the DMG:
 
 ```bash
-bash install-macos.sh
+bash install-macos.sh LCDiff-<version>-aarch64.dmg
 ```
 
 ### Ubuntu
@@ -99,6 +101,8 @@ Choose the artifact matching the installed Ubuntu LTS release:
 | --- | --- |
 | 22.04 LTS | `ubuntu22.04-amd64` AppImage or `.deb` |
 | 24.04 LTS | `ubuntu24.04-amd64` AppImage or `.deb` |
+
+Close LCDiff first; the installer does not replace a running app.
 
 ```bash
 bash install-linux.sh LCDiff_<version>_ubuntu22.04_amd64.AppImage
@@ -154,6 +158,26 @@ can install it manually.
    source**. For each replacement source, preview conflicts, choose overwrite
    or skip, stage the decisions, then choose **Apply**. Repeat for more
    sources, then choose **Save temp as** or **Discard temp**.
+
+### Compare from a terminal
+
+```bash
+lcdiff diff old.jar new.jar --json          # only real changes, with code diffs
+lcdiff diff old/lib new/lib                 # every JAR: changed, rebuilt, added, removed
+lcdiff old.jar new.jar --focus com.x.Order  # open Compare on one class
+```
+
+`diff` leaves out classes that were only built again and counts inner classes
+with their outer class. In folders it pairs JARs whose names differ only by
+version, such as `server-SNAPSHOT.jar` and `server.jar`; names that could pair
+in more than one way are listed and left unpaired. Differing manifests, Maven
+files, and signatures are listed as build metadata. The exit code is 0 after
+comparing and 2 on an error.
+
+The `lcdiff` command comes with the Linux packages. On macOS, install with
+`LCDIFF_LINK_CLI=1 bash install-macos.sh LCDiff-<version>-aarch64.dmg`, or run
+`/Applications/LCDiff.app/Contents/MacOS/lcdiff-desktop` directly. On Windows,
+run `lcdiff-desktop.exe` from the install folder.
 
 ### Compare pasted text
 

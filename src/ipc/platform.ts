@@ -89,12 +89,24 @@ export function confirmPrompt(message: string): Promise<boolean> {
     : Promise.resolve(globalThis.confirm(message));
 }
 
+// Only the Windows webview reports drops in physical pixels; the macOS and GTK ones
+// already use the logical pixels that window.innerWidth is measured in.
+function toLogicalPosition(event: WindowDragDropEvent): WindowDragDropEvent {
+  const { payload } = event;
+  if (payload.type === "leave" || !navigator.userAgent.includes("Windows")) return event;
+  const position = {
+    x: payload.position.x / window.devicePixelRatio,
+    y: payload.position.y / window.devicePixelRatio,
+  };
+  return { ...event, payload: { ...payload, position } };
+}
+
 export function subscribeWindowDragDrop(
   handler: (event: WindowDragDropEvent) => void,
   onError?: ListenErrorHandler,
 ): Unlisten {
   return ownRegistration(
-    () => getCurrentWindow().onDragDropEvent((event) => handler(event as WindowDragDropEvent)),
+    () => getCurrentWindow().onDragDropEvent((event) => handler(toLogicalPosition(event as WindowDragDropEvent))),
     onError,
   );
 }

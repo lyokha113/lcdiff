@@ -1,13 +1,15 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Cursor, Read, Write},
+    io::{self, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
 use serde::Serialize;
-use zip::{ZIP64_BYTES_THR, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{CompressionMethod, ZIP64_BYTES_THR, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+use crate::archive::{MAX_ENTRY_SIZE, is_empty_directory, is_folder_furniture};
+use crate::detect::detect_entry_kind;
 use crate::nested::ARCHIVE_SEPARATOR;
 use crate::{
     Archive, ArchiveSourceKind, EntryKind, Error, NestedArchiveCache, Result, is_nested,
@@ -87,11 +89,7 @@ fn export_archive_atomic_with_temp_path(
     destination: &Path,
     temp_path: &Path,
 ) -> Result<()> {
-    let mut output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(temp_path)
-        .map_err(Error::from)?;
+    let mut output = create_temp(temp_path, destination)?;
     let result = (|| {
         let mut input = File::open(source)?;
         io::copy(&mut input, &mut output)?;
@@ -204,79 +202,94 @@ impl MergePlan {
             return Err(Error::ArchiveChanged(target.path().to_path_buf()));
         }
         ensure_target_writable(target.path())?;
+        self.ensure_fits_single_file(target)?;
+        let signature_invalidated = self.touches_signed_archive(target)?;
         let raw = self.read_replacements()?;
         let copied_entries = raw.len();
-        let nested_rewrite = raw.keys().any(|key| crate::is_nested(key));
         let replacements = flatten_nested_replacements(target, raw)?;
-        let target_path = target.path();
-        let backup_path = options.backup.then(|| backup_path_for(target_path));
-        let result = if target.metadata().source_kind == ArchiveSourceKind::Directory {
-            rewrite_directory(target_path, &replacements, backup_path.as_deref()).map(|_| {
-                CommitResult {
-                    rewritten_path: target_path.to_path_buf(),
-                    backup_path,
-                    signature_invalidated: nested_rewrite,
-                    copied_entries,
-                }
-            })
-        } else if target.metadata().source_kind == ArchiveSourceKind::File {
-            // File source is a single backing file: exactly one replacement, written
-            // whole-file. The entry key is irrelevant — the bytes go to `target_path`.
-            debug_assert_eq!(
-                replacements.len(),
-                1,
-                "File source must have exactly one replacement"
-            );
-            // Single backing file: write the one replacement's bytes atomically.
-            let bytes = replacements.values().next().ok_or(Error::EmptyMergePlan)?;
-            let temp_path = temp_path_for(target_path);
-            let write = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temp_path)
-                .and_then(|mut f| {
-                    f.write_all(bytes)?;
-                    f.sync_all()
-                })
-                .map_err(Error::from)
-                .and_then(|_| {
-                    if let Some(backup_path) = &backup_path {
-                        fs::copy(target_path, backup_path)?;
-                    }
-                    atomic_replace(&temp_path, target_path)
-                })
-                .inspect_err(|_| {
-                    fs::remove_file(&temp_path).ok();
-                });
-            write.map(|_| CommitResult {
-                rewritten_path: target_path.to_path_buf(),
-                backup_path,
-                signature_invalidated: false,
-                copied_entries,
-            })
+        let source_kind = target.metadata().source_kind;
+        let backup_path = options.backup.then(|| {
+            if source_kind == ArchiveSourceKind::Directory {
+                free_backup_folder(target.path())
+            } else {
+                backup_path_for(target.path())
+            }
+        });
+        let result = if source_kind == ArchiveSourceKind::Directory {
+            rewrite_directory(target, &replacements, backup_path.as_deref())
         } else {
-            let temp_path = temp_path_for(target_path);
-            rewrite_archive(target_path, &temp_path, &replacements)
-                .and_then(|_| {
-                    if let Some(backup_path) = &backup_path {
-                        fs::copy(target_path, backup_path)?;
-                    }
-                    atomic_replace(&temp_path, target_path)
-                })
-                .map(|_| CommitResult {
-                    rewritten_path: target_path.to_path_buf(),
-                    backup_path,
-                    signature_invalidated: target.metadata().signed || nested_rewrite,
-                    copied_entries,
-                })
-                .inspect_err(|_| {
-                    fs::remove_file(&temp_path).ok();
-                })
-        };
+            replace_file(target.path(), backup_path.as_deref(), |output| {
+                if source_kind == ArchiveSourceKind::Archive {
+                    let source = ZipArchive::new(File::open(target.path())?)?;
+                    rewrite_zip(source, output, &replacements)?.sync_all()?;
+                } else {
+                    // The entry key is irrelevant: the bytes are the whole file.
+                    let bytes = replacements.values().next().ok_or(Error::EmptyMergePlan)?;
+                    let mut output = output;
+                    output.write_all(bytes)?;
+                    output.sync_all()?;
+                }
+                Ok(())
+            })
+        }
+        .map(|()| CommitResult {
+            rewritten_path: target.path().to_path_buf(),
+            backup_path,
+            signature_invalidated,
+            copied_entries,
+        });
         if result.is_ok() {
             self.clear();
         }
         result
+    }
+
+    /// A single file has no entries to add to: the one replacement becomes the
+    /// whole file, so it has to be that file and not, say, a class from a JAR.
+    fn ensure_fits_single_file(&self, target: &Archive) -> Result<()> {
+        if target.metadata().source_kind != ArchiveSourceKind::File {
+            return Ok(());
+        }
+        let fits = match self.ops.as_slice() {
+            [StagedOp::Write { .. }] => true,
+            [
+                StagedOp::Copy {
+                    source_snapshot,
+                    target_entry_path,
+                    ..
+                },
+            ] => {
+                source_snapshot.metadata().source_kind == ArchiveSourceKind::File
+                    || target.entry(target_entry_path).is_some()
+            }
+            _ => false,
+        };
+        if fits {
+            Ok(())
+        } else {
+            Err(Error::SingleFileTarget(target.path().to_path_buf()))
+        }
+    }
+
+    /// True when saving breaks the signature of `target` or of a JAR inside it.
+    pub fn touches_signed_archive(&self, target: &Archive) -> Result<bool> {
+        if target.metadata().signed {
+            return Ok(true);
+        }
+        let mut cache = NestedArchiveCache::new()?;
+        for op in &self.ops {
+            let path = op.target_entry_path();
+            for (index, _) in path.match_indices(ARCHIVE_SEPARATOR) {
+                match cache.resolve_archive(target, &path[..index]) {
+                    Ok(archive) if archive.metadata().signed => return Ok(true),
+                    Ok(_) => {}
+                    // The whole inner archive may be staged as a copy as well.
+                    Err(Error::EntryNotFound(_)) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn read_replacements(&self) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -310,7 +323,8 @@ impl MergePlan {
 
 fn ensure_target_writable(target_path: &Path) -> Result<()> {
     let metadata = fs::metadata(target_path)?;
-    if metadata.permissions().readonly() {
+    // Windows marks customised folders read-only; it says nothing about files in them.
+    if (cfg!(unix) || metadata.is_file()) && metadata.permissions().readonly() {
         return Err(Error::Io(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("target is read-only: {}", target_path.display()),
@@ -322,52 +336,133 @@ fn ensure_target_writable(target_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write a new version beside `target_path` and swap it in, so an interrupted
+/// save leaves the old file. A link keeps pointing at the file it names.
+fn replace_file(
+    target_path: &Path,
+    backup_path: Option<&Path>,
+    write: impl FnOnce(File) -> Result<()>,
+) -> Result<()> {
+    let real_path = if fs::symlink_metadata(target_path)?.file_type().is_symlink() {
+        fs::canonicalize(target_path)?
+    } else {
+        target_path.to_path_buf()
+    };
+    let temp_path = temp_path_for(&real_path);
+    let output = create_temp(&temp_path, &real_path)?;
+    write(output)
+        .and_then(|()| {
+            if let Some(backup_path) = backup_path {
+                fs::copy(target_path, backup_path)?;
+            }
+            atomic_replace(&temp_path, &real_path)
+        })
+        .inspect_err(|_| {
+            fs::remove_file(&temp_path).ok();
+        })
+}
+
+/// The new file replaces `target_path`, so it starts with the same permissions.
+fn create_temp(temp_path: &Path, target_path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(temp_path)?;
+    if let Ok(metadata) = fs::metadata(target_path)
+        && let Err(error) = file.set_permissions(metadata.permissions())
+    {
+        fs::remove_file(temp_path).ok();
+        return Err(error.into());
+    }
+    Ok(file)
+}
+
 fn rewrite_directory(
-    target_root: &Path,
+    target: &Archive,
     replacements: &BTreeMap<String, Vec<u8>>,
     backup_path: Option<&Path>,
 ) -> Result<()> {
+    let root = target.path();
+    // Refuse the whole save before the first write, not halfway through it.
+    let outputs = replacements
+        .iter()
+        .map(|(entry_path, bytes)| Ok((folder_output(target, entry_path)?, bytes)))
+        .collect::<Result<Vec<_>>>()?;
+    ensure_distinct_on_disk(root, replacements.keys())?;
     if let Some(backup_path) = backup_path {
-        copy_directory_backup(target_root, backup_path)?;
+        copy_dir_all(root, backup_path)?;
     }
-    for (entry_path, bytes) in replacements {
-        let normalized = normalize_archive_entry_path(entry_path)?;
-        let output_path = target_root.join(&normalized);
-        if output_path.is_dir() {
-            return Err(Error::CannotCopyDirectory(normalized));
+    let mut temps = Vec::new();
+    let written = (|| {
+        for (output_path, bytes) in &outputs {
+            if let Some(parent) = output_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let temp_path = temp_path_for(output_path);
+            let mut file = create_temp(&temp_path, output_path)?;
+            temps.push((temp_path, output_path));
+            file.write_all(bytes)?;
+            file.sync_all()?;
         }
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)?;
+        for (temp_path, output_path) in &temps {
+            atomic_replace(temp_path, output_path)?;
         }
-        let temp_path = temp_path_for(&output_path);
-        let write_result = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)
-            .and_then(|mut file| {
-                file.write_all(bytes)?;
-                file.sync_all()
-            })
-            .map_err(Error::from)
-            .and_then(|_| atomic_replace(&temp_path, &output_path));
-        if write_result.is_err() {
-            fs::remove_file(&temp_path).ok();
+        sync_parent(root)
+    })();
+    if written.is_err() {
+        for (temp_path, _) in &temps {
+            fs::remove_file(temp_path).ok();
         }
-        write_result?;
     }
-    sync_parent(target_root)?;
-    Ok(())
+    written
 }
 
-fn copy_directory_backup(source: &Path, backup_path: &Path) -> Result<()> {
-    if backup_path.exists() {
-        if backup_path.is_dir() {
-            fs::remove_dir_all(backup_path)?;
-        } else {
-            fs::remove_file(backup_path)?;
+/// Where a folder target stores `entry_path`, when writing there replaces only
+/// the entry the user chose.
+fn folder_output(target: &Archive, entry_path: &str) -> Result<PathBuf> {
+    let normalized = normalize_archive_entry_path(entry_path)?;
+    let mut output_path = target.path().to_path_buf();
+    for part in normalized.split('/') {
+        output_path.push(part);
+        if fs::symlink_metadata(&output_path).is_ok_and(|metadata| metadata.is_symlink()) {
+            return Err(Error::SymlinkInTarget(output_path));
         }
     }
-    copy_dir_all(source, backup_path)?;
+    if output_path.is_dir() {
+        return Err(Error::CannotCopyDirectory(normalized));
+    }
+    // The index holds exact names, so a file it does not know was found under
+    // another spelling (`A.class` for `a.class`).
+    if output_path.exists()
+        && target.entry(&normalized).is_none()
+        && !output_path.file_name().is_some_and(is_folder_furniture)
+    {
+        return Err(Error::NameCollision(normalized));
+    }
+    Ok(output_path)
+}
+
+/// Two staged names that differ only by case are one file on most Macs and PCs.
+fn ensure_distinct_on_disk<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> Result<()> {
+    let mut seen = HashSet::new();
+    let Some(clash) = paths
+        .into_iter()
+        .find(|path| !seen.insert(path.to_lowercase()))
+    else {
+        return Ok(());
+    };
+    let probe = tempfile::Builder::new()
+        .prefix(".lcdiff-case-")
+        .tempfile_in(root)?;
+    let upper = probe
+        .path()
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_uppercase();
+    if root.join(upper).exists() {
+        return Err(Error::NameCollision(clash.clone()));
+    }
     Ok(())
 }
 
@@ -393,11 +488,13 @@ fn copy_dir_all(source: &Path, destination: &Path) -> Result<()> {
 pub fn read_zip_entry_from_bytes(zip_bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let name = normalize_archive_entry_path(name)?;
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))?;
-    let mut entry = archive
+    let entry = archive
         .by_name(&name)
         .map_err(|_| Error::EntryNotFound(name.clone()))?;
-    let mut out = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut out)?;
+    let mut out = Vec::new();
+    if entry.take(MAX_ENTRY_SIZE + 1).read_to_end(&mut out)? as u64 > MAX_ENTRY_SIZE {
+        return Err(Error::EntryTooLarge(name));
+    }
     Ok(out)
 }
 
@@ -408,37 +505,75 @@ pub fn rewrite_zip_bytes(
     zip_bytes: &[u8],
     replacements: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    let mut source = ZipArchive::new(Cursor::new(zip_bytes))?;
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let source = ZipArchive::new(Cursor::new(zip_bytes))?;
+    let output = rewrite_zip(source, Cursor::new(Vec::new()), replacements)?;
+    Ok(output.into_inner())
+}
+
+/// Copy `source` to `output` with `replacements` in place. Entries that stay are
+/// copied as stored, so their metadata and compressed bytes do not change.
+fn rewrite_zip<R: Read + Seek, W: Write + Seek>(
+    mut source: ZipArchive<R>,
+    mut output: W,
+    replacements: &BTreeMap<String, Vec<u8>>,
+) -> Result<W> {
+    // An executable JAR has a shell script in front of the first entry.
+    let mut prefix = None::<u64>;
+    for index in 0..source.len() {
+        let start = source.by_index_raw(index)?.header_start();
+        prefix = Some(prefix.map_or(start, |current| current.min(start)));
+    }
+    let comment = source.comment().to_vec();
+    if let Some(prefix) = prefix.filter(|&prefix| prefix > 0) {
+        let mut input = source.into_inner();
+        input.rewind()?;
+        io::copy(&mut input.by_ref().take(prefix), &mut output)?;
+        source = ZipArchive::new(input)?;
+    }
+    let mut writer = ZipWriter::new(output);
+    writer.set_raw_comment(comment.into_boxed_slice());
     let mut pending = replacements.clone();
     for index in 0..source.len() {
-        let mut entry = source.by_index(index)?;
-        let path = normalize_archive_entry_path(entry.name())?;
-        let options = entry
-            .options()
-            .large_file(entry.size().max(entry.compressed_size()) >= ZIP64_BYTES_THR)
-            .unix_permissions(entry.unix_mode().unwrap_or(0o644));
-        if entry.is_dir() {
-            writer.add_directory(path, options)?;
-            continue;
-        }
-        writer.start_file(path.clone(), options)?;
-        if let Some(replacement) = pending.remove(&path) {
-            writer.write_all(&replacement)?;
+        let entry = source.by_index_raw(index)?;
+        let name = entry.name().to_owned();
+        let options = entry.options();
+        if is_empty_directory(&entry) {
+            writer.add_directory(name, options)?;
+        } else if let Some(bytes) = pending.remove(&normalize_archive_entry_path(&name)?) {
+            let method = match entry.compression() {
+                CompressionMethod::Stored => CompressionMethod::Stored,
+                _ => CompressionMethod::Deflated,
+            };
+            let options = options
+                .compression_method(method)
+                .large_file(bytes.len() as u64 >= ZIP64_BYTES_THR);
+            writer.start_file(name, options)?;
+            writer.write_all(&bytes)?;
+        } else if entry.is_symlink() {
+            drop(entry);
+            let mut link = String::new();
+            source.by_index(index)?.read_to_string(&mut link)?;
+            writer.add_symlink(name, link, options)?;
         } else {
-            io::copy(&mut entry, &mut writer)?;
+            writer.raw_copy_file(entry)?;
         }
     }
     for (path, bytes) in pending {
+        // Java reads JARs inside an executable JAR in place, which needs them stored.
+        let method = if detect_entry_kind(&path, false) == EntryKind::Archive {
+            CompressionMethod::Stored
+        } else {
+            CompressionMethod::Deflated
+        };
         writer.start_file(
             path,
             SimpleFileOptions::default()
                 .large_file(bytes.len() as u64 >= ZIP64_BYTES_THR)
-                .compression_method(zip::CompressionMethod::Deflated),
+                .compression_method(method),
         )?;
         writer.write_all(&bytes)?;
     }
-    Ok(writer.finish()?.into_inner())
+    Ok(writer.finish()?)
 }
 
 /// Apply replacements (keys relative to `archive_bytes`, possibly nested via
@@ -463,7 +598,11 @@ fn apply_nested_replacements(
         }
     }
     for (child_entry, child_repls) in nested {
-        let original = read_zip_entry_from_bytes(archive_bytes, &child_entry)?;
+        // A copy of the whole inner archive may be staged next to edits inside it.
+        let original = match direct.remove(&child_entry) {
+            Some(staged) => staged,
+            None => read_zip_entry_from_bytes(archive_bytes, &child_entry)?,
+        };
         let rewritten = apply_nested_replacements(&original, &child_repls)?;
         direct.insert(child_entry, rewritten);
     }
@@ -492,56 +631,14 @@ fn flatten_nested_replacements(
         }
     }
     for (archive_entry, child_repls) in nested {
-        let original = target.read_entry(&archive_entry)?;
+        let original = match direct.remove(&archive_entry) {
+            Some(staged) => staged,
+            None => target.read_entry(&archive_entry)?,
+        };
         let rewritten = apply_nested_replacements(&original, &child_repls)?;
         direct.insert(archive_entry, rewritten);
     }
     Ok(direct)
-}
-
-fn rewrite_archive(
-    target_path: &Path,
-    temp_path: &Path,
-    replacements: &BTreeMap<String, Vec<u8>>,
-) -> Result<()> {
-    let source_file = File::open(target_path)?;
-    let mut source = ZipArchive::new(source_file)?;
-    let temp_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(temp_path)?;
-    let mut writer = ZipWriter::new(temp_file);
-    let mut pending = replacements.clone();
-    for index in 0..source.len() {
-        let mut entry = source.by_index(index)?;
-        let path = normalize_archive_entry_path(entry.name())?;
-        let options = entry
-            .options()
-            .large_file(entry.size().max(entry.compressed_size()) >= ZIP64_BYTES_THR)
-            .unix_permissions(entry.unix_mode().unwrap_or(0o644));
-        if entry.is_dir() {
-            writer.add_directory(path, options)?;
-            continue;
-        }
-        writer.start_file(path.clone(), options)?;
-        if let Some(replacement) = pending.remove(&path) {
-            writer.write_all(&replacement)?;
-        } else {
-            io::copy(&mut entry, &mut writer)?;
-        }
-    }
-    for (path, bytes) in pending {
-        writer.start_file(
-            path,
-            SimpleFileOptions::default()
-                .large_file(bytes.len() as u64 >= ZIP64_BYTES_THR)
-                .compression_method(zip::CompressionMethod::Deflated),
-        )?;
-        writer.write_all(&bytes)?;
-    }
-    let file = writer.finish()?;
-    file.sync_all()?;
-    Ok(())
 }
 
 fn atomic_replace(temp_path: &Path, target_path: &Path) -> Result<()> {
@@ -591,8 +688,11 @@ fn atomic_replace_windows(temp_path: &Path, target_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Windows cannot open a folder as a file; its renames are written through.
 fn sync_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if cfg!(unix)
+        && let Some(parent) = path.parent()
+    {
         File::open(parent)?.sync_all()?;
     }
     Ok(())
@@ -609,9 +709,24 @@ fn temp_path_for(path: &Path) -> PathBuf {
 }
 
 fn backup_path_for(path: &Path) -> PathBuf {
-    let mut backup = path.as_os_str().to_owned();
+    // Collecting drops a trailing slash, which would put the backup inside a folder.
+    let mut backup = path.components().collect::<PathBuf>().into_os_string();
     backup.push(".bak");
     PathBuf::from(backup)
+}
+
+/// A folder named `<folder>.bak` may not be ours to delete, so take a free name.
+fn free_backup_folder(path: &Path) -> PathBuf {
+    let first = backup_path_for(path);
+    let mut candidate = first.clone();
+    let mut number = 2;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        let mut name = first.clone().into_os_string();
+        name.push(format!("-{number}"));
+        candidate = PathBuf::from(name);
+        number += 1;
+    }
+    candidate
 }
 
 #[cfg(test)]

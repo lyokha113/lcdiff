@@ -1,4 +1,7 @@
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 use tauri::{
     AppHandle, Manager, RunEvent, Runtime,
@@ -9,7 +12,7 @@ use tauri::{
 };
 
 use crate::{
-    events::{emit_app_action, emit_open_paths},
+    events::{OsOpenPathsPayload, emit_app_action, emit_open_paths},
     state::{SharedState, SidecarShutdowns},
 };
 
@@ -151,6 +154,17 @@ fn custom_submenu<R: Runtime, M: Manager<R>>(
     submenu.build()
 }
 
+const QUIT: &str = "app.quit";
+
+/// The system's own Quit item ends the process without asking the window about
+/// unsaved work.
+fn quit_item<R: Runtime>(
+    handle: &AppHandle<R>,
+    app_name: &str,
+) -> tauri::Result<tauri::menu::MenuItem<R>> {
+    menu_item_for_action(handle, QUIT, &format!("Quit {app_name}"), "CmdOrCtrl+Q")
+}
+
 pub(crate) struct CloseWindowPlacement {
     pub(crate) file: bool,
     pub(crate) window: bool,
@@ -195,7 +209,7 @@ pub(crate) fn build_app_menu<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<M
             .item(&PredefinedMenuItem::hide(handle, None)?)
             .item(&PredefinedMenuItem::hide_others(handle, None)?)
             .separator()
-            .item(&PredefinedMenuItem::quit(handle, None)?)
+            .item(&quit_item(handle, &package.name)?)
             .build()?,
     )?;
 
@@ -216,9 +230,7 @@ pub(crate) fn build_app_menu<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<M
     }
     #[cfg(not(target_os = "macos"))]
     {
-        file = file
-            .separator()
-            .item(&PredefinedMenuItem::quit(handle, None)?);
+        file = file.separator().item(&quit_item(handle, &package.name)?);
     }
     menu.append(&file.build()?)?;
 
@@ -295,15 +307,37 @@ pub(crate) fn install_app_menu<R: Runtime>(app: &tauri::App<R>) -> tauri::Result
     Ok(())
 }
 
-pub(crate) fn open_paths_from_args<I, S>(args: I) -> Vec<PathBuf>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    args.into_iter()
-        .skip(1)
-        .filter_map(|arg| open_path_from_arg(arg.as_ref()))
-        .collect()
+/// Reads `[--focus <class>] <path>...` as typed in `cwd`; other options are not ours.
+pub(crate) fn open_paths_from_args(
+    args: impl IntoIterator<Item = String>,
+    cwd: &Path,
+) -> OsOpenPathsPayload {
+    let mut request = OsOpenPathsPayload::default();
+    let mut args = args.into_iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--focus" {
+            request.focus = args.next();
+        } else if let Some(focus) = arg.strip_prefix("--focus=") {
+            request.focus = Some(focus.to_owned());
+        } else if let Some(path) = open_path_from_arg(&arg) {
+            request
+                .paths
+                .push(resolve(cwd, &path).display().to_string());
+        }
+    }
+    request
+}
+
+/// Folders are shown by name, so `.` and `..` have to go. Windows does that
+/// without `canonicalize`, whose `\\?\` prefix would show up in the window.
+fn resolve(cwd: &Path, path: &Path) -> PathBuf {
+    let joined = cwd.join(path);
+    let resolved = if cfg!(windows) {
+        std::path::absolute(&joined)
+    } else {
+        joined.canonicalize()
+    };
+    resolved.unwrap_or(joined)
 }
 
 fn open_path_from_arg(arg: &str) -> Option<PathBuf> {
@@ -317,33 +351,56 @@ fn open_path_from_arg(arg: &str) -> Option<PathBuf> {
     Some(PathBuf::from(arg))
 }
 
-pub(crate) fn startup_open_paths() -> Vec<PathBuf> {
-    open_paths_from_args(env::args_os().map(|arg| arg.to_string_lossy().to_string()))
+pub(crate) fn startup_open_paths() -> OsOpenPathsPayload {
+    open_paths_from_args(
+        env::args_os().map(|arg| arg.to_string_lossy().to_string()),
+        &launch_dir(),
+    )
 }
 
-pub(crate) fn path_strings(paths: Vec<PathBuf>) -> Vec<String> {
-    paths
-        .into_iter()
-        .map(|path| path.display().to_string())
-        .filter(|path| !path.is_empty())
-        .collect()
+/// The folder the user typed the command in. An AppImage changes its own working
+/// folder before LCDiff starts and leaves the original in `OWD`.
+pub(crate) fn launch_dir() -> PathBuf {
+    launch_dir_from(
+        env::var_os("APPIMAGE").and_then(|_| env::var_os("OWD")),
+        env::current_dir().unwrap_or_default(),
+    )
 }
 
-pub(crate) fn store_and_emit_open_paths<R: Runtime>(app: &AppHandle<R>, paths: Vec<PathBuf>) {
-    let paths = path_strings(paths);
-    if paths.is_empty() {
+fn launch_dir_from(appimage_owd: Option<std::ffi::OsString>, current: PathBuf) -> PathBuf {
+    appimage_owd
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or(current)
+}
+
+pub(crate) fn store_and_emit_open_paths<R: Runtime>(
+    app: &AppHandle<R>,
+    request: OsOpenPathsPayload,
+) {
+    if request.paths.is_empty() {
         return;
     }
     if let Some(state) = app.try_state::<SharedState>()
         && let Ok(mut state) = state.lock()
     {
-        state.push_pending_open_paths(paths.clone());
+        state.push_pending_open_paths(request.clone());
     }
-    emit_open_paths(app, paths);
+    emit_open_paths(app, request);
 }
 
 pub(crate) fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
     let action_id = event.id().as_ref().to_owned();
+    if action_id == QUIT {
+        match app.get_webview_window("main") {
+            // The window asks about unsaved work, and the app ends with it.
+            Some(window) => {
+                window.close().ok();
+            }
+            None => app.exit(0),
+        }
+        return;
+    }
     if MENU_ACTIONS
         .iter()
         .any(|(_, known_id, _, _)| *known_id == action_id)
@@ -353,10 +410,11 @@ pub(crate) fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent
 }
 
 pub(crate) fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
-    if matches!(&event, RunEvent::Exit)
-        && let Some(shutdowns) = app.try_state::<SidecarShutdowns>()
-    {
-        shutdowns.shutdown_sidecars();
+    if matches!(&event, RunEvent::Exit) {
+        if let Some(shutdowns) = app.try_state::<SidecarShutdowns>() {
+            shutdowns.shutdown_sidecars();
+        }
+        lcdiff_core::remove_extracted_archives();
     }
 
     #[cfg(target_os = "macos")]
@@ -365,8 +423,31 @@ pub(crate) fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) 
             let paths = urls
                 .into_iter()
                 .filter_map(|url| url.to_file_path().ok())
+                .map(|path| path.display().to_string())
                 .collect();
-            store_and_emit_open_paths(app, paths);
+            store_and_emit_open_paths(app, OsOpenPathsPayload { paths, focus: None });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::launch_dir_from;
+
+    #[test]
+    fn an_appimage_resolves_paths_where_the_user_started_it() {
+        let current = std::env::temp_dir();
+        let typed_in = current.join("work");
+        assert_eq!(
+            launch_dir_from(Some(typed_in.clone().into()), current.clone()),
+            typed_in
+        );
+        assert_eq!(launch_dir_from(Some("".into()), current.clone()), current);
+        assert_eq!(
+            launch_dir_from(None, PathBuf::from("x")),
+            PathBuf::from("x")
+        );
     }
 }

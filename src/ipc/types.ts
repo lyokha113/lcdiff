@@ -114,6 +114,7 @@ export interface DeepSearchMatch {
 
 export interface OsOpenPathsPayload {
   paths: string[];
+  focus: string | null;
 }
 
 export interface AppActionPayload {

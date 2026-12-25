@@ -20,7 +20,7 @@ use super::{
     system_fonts::SystemFont,
 };
 
-const COMMAND_NAMES: [&str; 38] = [
+const COMMAND_NAMES: [&str; 39] = [
     "validate_path",
     "platform_hints",
     "list_system_fonts",
@@ -28,6 +28,7 @@ const COMMAND_NAMES: [&str; 38] = [
     "open_compare_sources",
     "compute_diff",
     "compute_nested_diff",
+    "find_rebuilt_entries",
     "open_view_source",
     "list_view_sources",
     "read_entry",
@@ -86,7 +87,7 @@ const COMMAND_SOURCES: [&str; 6] = [
 const EVENTS_SOURCE: &str = include_str!("events.rs");
 const MENU_SOURCE: &str = include_str!("menu.rs");
 
-const COMMAND_SIGNATURE_NAMES: [&str; 38] = [
+const COMMAND_SIGNATURE_NAMES: [&str; 39] = [
     "validate_path",
     "platform_hints",
     "pending_open_paths",
@@ -94,6 +95,7 @@ const COMMAND_SIGNATURE_NAMES: [&str; 38] = [
     "open_compare_sources",
     "compute_diff",
     "compute_nested_diff",
+    "find_rebuilt_entries",
     "open_view_source",
     "list_view_sources",
     "read_entry",
@@ -127,14 +129,15 @@ const COMMAND_SIGNATURE_NAMES: [&str; 38] = [
     "discard_temp_target",
 ];
 
-const COMMAND_SIGNATURES: [&str; 38] = [
+const COMMAND_SIGNATURES: [&str; 39] = [
     "fnvalidate_path(raw:String)->Result<String,String>",
     "fnplatform_hints()->PlatformHints",
-    "fnpending_open_paths(state:State<'_,SharedState>)->Result<Vec<String>,String>",
+    "fnpending_open_paths(state:State<'_,SharedState>,)->Result<OsOpenPathsPayload,String>",
     "asyncfnopen_archive(path:String,side:Side,state:State<'_,SharedState>,)->Result<ArchiveSummary,String>",
     "asyncfnopen_compare_sources(left_path:String,right_path:String,state:State<'_,SharedState>,)->Result<CompareSourcesResult,String>",
     "asyncfncompute_diff(state:State<'_,SharedState>)->Result<ArchiveDiff,String>",
     "asyncfncompute_nested_diff(nested_path:String,state:State<'_,SharedState>,)->Result<ArchiveDiff,String>",
+    "asyncfnfind_rebuilt_entries(nested_path:Option<String>,state:State<'_,SharedState>,)->Result<Vec<String>,String>",
     "asyncfnopen_view_source(path:String,state:State<'_,SharedState>,)->Result<ViewSourceSummary,String>",
     "fnlist_view_sources(state:State<'_,SharedState>,)->Result<Vec<ViewSourceSummary>,String>",
     "asyncfnread_entry(side:Side,entry_path:String,state:State<'_,SharedState>,)->Result<EntryPreview,String>",
@@ -656,9 +659,10 @@ fn serializes_os_open_and_app_action_event_payloads() {
     assert_eq!(
         to_value(OsOpenPathsPayload {
             paths: vec!["left.jar".to_owned(), "right.jar".to_owned()],
+            focus: None,
         })
         .unwrap(),
-        json!({ "paths": ["left.jar", "right.jar"] }),
+        json!({ "paths": ["left.jar", "right.jar"], "focus": null }),
     );
     assert_eq!(
         to_value(AppActionPayload {

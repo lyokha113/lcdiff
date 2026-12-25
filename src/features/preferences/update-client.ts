@@ -1,6 +1,7 @@
 import {
   checkNativeUpdate,
   getAppVersion,
+  getInstalledBundleType,
   openExternalUrl,
   relaunchApp,
   type NativeUpdate,
@@ -50,6 +51,15 @@ async function appVersion(): Promise<string | undefined> {
   }
 }
 
+// The published update is an AppImage, which cannot replace a system package.
+async function isSystemPackage(): Promise<boolean> {
+  try {
+    return ["deb", "rpm"].includes(await getInstalledBundleType());
+  } catch {
+    return false;
+  }
+}
+
 export async function checkForAppUpdate(
   source: UpdateSource,
   now: () => number = Date.now,
@@ -67,6 +77,18 @@ export async function checkForAppUpdate(
         checkedAt,
         currentVersion,
         message: "You are up to date.",
+      };
+    }
+
+    if (await isSystemPackage()) {
+      return {
+        ...IDLE_UPDATE_STATE,
+        status: "fallback",
+        source,
+        checkedAt,
+        currentVersion,
+        latestVersion: update.version,
+        message: `LCDiff v${update.version} is available. Update it with your package manager or from the release page.`,
       };
     }
 
@@ -103,6 +125,7 @@ const PROGRESS_THROTTLE_MS = 200;
 export async function downloadAndInstallAppUpdate(
   state: AppUpdateState,
   onProgress?: (progress: DownloadProgress) => void,
+  confirmInstall?: () => Promise<boolean>,
 ): Promise<AppUpdateState> {
   if (state.status !== "available" || !state.update) {
     return {
@@ -136,7 +159,7 @@ export async function downloadAndInstallAppUpdate(
   };
 
   try {
-    await state.update.downloadAndInstall((event) => {
+    await state.update.download((event) => {
       if (event.event === "Started") {
         totalBytes = event.data.contentLength ?? null;
         downloadedBytes = 0;
@@ -150,6 +173,16 @@ export async function downloadAndInstallAppUpdate(
       }
     });
     if (trailingTimer) clearTimeout(trailingTimer);
+    // Asked only now: the user can keep editing while the download runs, and on
+    // Windows installing ends the process.
+    if (confirmInstall && !(await confirmInstall())) {
+      return {
+        ...state,
+        message: "Update not installed. Save or discard your unsaved work first.",
+        progress: undefined,
+      };
+    }
+    await state.update.install();
     return {
       ...state,
       status: "readyToRestart",

@@ -158,4 +158,25 @@ describe("platform adapter", () => {
 
     expect(tauri.currentWindow.destroy).toHaveBeenCalledOnce();
   });
+
+  it("converts drop positions to logical pixels on Windows only", () => {
+    const agent = vi.spyOn(navigator, "userAgent", "get");
+    vi.stubGlobal("devicePixelRatio", 2);
+    const onDrop = vi.fn();
+    subscribeWindowDragDrop(onDrop);
+    const drop = tauri.currentWindow.onDragDropEvent.mock.calls[0][0];
+    const payload = { type: "drop" as const, paths: ["/tmp/a.jar"], position: { x: 1000, y: 40 } };
+
+    agent.mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+    drop({ payload });
+    agent.mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    drop({ payload });
+
+    expect(onDrop.mock.calls.map(([event]) => event.payload.position)).toEqual([
+      { x: 500, y: 20 },
+      { x: 1000, y: 40 },
+    ]);
+    vi.unstubAllGlobals();
+    agent.mockRestore();
+  });
 });

@@ -7,6 +7,12 @@ use std::{
 use crate::{Error, Result};
 
 pub fn validate_path(raw: &str) -> Result<PathBuf> {
+    // A path that exists as given needs no cleaning, which would turn
+    // `\\server\share` or a name ending in a space into another path.
+    let exact = Path::new(raw);
+    if exact.is_absolute() && (exact.is_file() || exact.is_dir()) {
+        return Ok(exact.to_path_buf());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::EmptyPath);
@@ -75,7 +81,8 @@ fn strip_matching_quotes(value: &str) -> &str {
 }
 
 fn unescape_pasted_path(value: &str) -> std::borrow::Cow<'_, str> {
-    if !value.contains('\\') {
+    // Windows network and verbatim paths start with two backslashes.
+    if !value.contains('\\') || value.starts_with(r"\\") {
         return std::borrow::Cow::Borrowed(value);
     }
     let mut result = String::with_capacity(value.len());
@@ -131,7 +138,7 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::{home_dir_from_env, unescape_pasted_path};
+    use super::{home_dir_from_env, unescape_pasted_path, validate_path};
     use std::{ffi::OsString, path::PathBuf};
 
     #[test]
@@ -181,6 +188,27 @@ mod tests {
         assert_eq!(
             unescape_pasted_path("/tmp/sample\\ archive.jar"),
             "/tmp/sample archive.jar"
+        );
+    }
+
+    #[test]
+    fn unescape_pasted_path_preserves_windows_network_and_verbatim_paths() {
+        for path in [r"\\server\share\app.jar", r"\\?\C:\Users\me\app.jar"] {
+            assert_eq!(unescape_pasted_path(path), path);
+        }
+    }
+
+    #[test]
+    fn an_existing_path_is_used_exactly_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("n.txt");
+        let quoted = dir.path().join("n.txt'");
+        std::fs::write(&plain, "plain").unwrap();
+        std::fs::write(&quoted, "quoted").unwrap();
+        assert_eq!(validate_path(quoted.to_str().unwrap()).unwrap(), quoted);
+        assert_eq!(
+            validate_path(&format!("  {} ", plain.display())).unwrap(),
+            plain
         );
     }
 

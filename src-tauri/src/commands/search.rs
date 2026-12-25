@@ -62,9 +62,10 @@ pub(crate) fn search_archive(
 
         match entry.kind {
             EntryKind::Text if options.include_text => {
-                let bytes = archive
-                    .read_entry(&entry.path)
-                    .map_err(|error| error.to_string())?;
+                // One damaged entry must not end the search in all the others.
+                let Ok(bytes) = archive.read_entry(&entry.path) else {
+                    continue;
+                };
                 if let Some((line, preview)) =
                     line_match_for_search(&String::from_utf8_lossy(&bytes), &query_lower)
                 {
@@ -76,9 +77,10 @@ pub(crate) fn search_archive(
                 }
             }
             EntryKind::Class if options.include_constants => {
-                let bytes = archive
-                    .read_entry(&entry.path)
-                    .map_err(|error| error.to_string())?;
+                // One damaged entry must not end the search in all the others.
+                let Ok(bytes) = archive.read_entry(&entry.path) else {
+                    continue;
+                };
                 if let Some(preview) = search_constant_pool(&bytes, &query)
                     .ok()
                     .and_then(|values| values.into_iter().next())

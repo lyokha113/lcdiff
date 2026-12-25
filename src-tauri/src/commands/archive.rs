@@ -1,3 +1,5 @@
+use std::sync::{Arc, atomic::Ordering};
+
 use lcdiff_core::{Archive, ArchiveDiff, ComparePair, PairStatus, compare};
 use tauri::State;
 
@@ -7,6 +9,7 @@ use crate::{
         open_archive_from_path, open_compare_archives_from_paths, open_view_archive_from_path,
         resolve_optional_side_nested_archive, resolve_view_nested_archive,
     },
+    code_compare::is_rebuilt,
     state::{
         ArchiveSummary, CompareSourcesResult, SharedState, ViewSourceSummary,
         install_prepared_compare_archives, prepare_compare_archives, side_snapshot,
@@ -19,8 +22,8 @@ pub(crate) async fn open_archive(
     side: Side,
     state: State<'_, SharedState>,
 ) -> Result<ArchiveSummary, String> {
-    {
-        let state = state
+    let tickets = {
+        let mut state = state
             .lock()
             .map_err(|_| "state lock is poisoned".to_owned())?;
         // Fast-path: avoid the blocking open if staging is already in progress;
@@ -28,11 +31,13 @@ pub(crate) async fn open_archive(
         if state.any_pending() {
             return Err("save staged copies before changing an archive".to_owned());
         }
-    }
+        state.begin_open(&[side])
+    };
     let archive = open_archive_from_path(path).await?;
     let mut state = state
         .lock()
         .map_err(|_| "state lock is poisoned".to_owned())?;
+    state.ensure_latest_open(&[side], tickets)?;
     state.install_archive(archive, side)
 }
 
@@ -42,9 +47,14 @@ pub(crate) async fn open_compare_sources(
     right_path: String,
     state: State<'_, SharedState>,
 ) -> Result<CompareSourcesResult, String> {
+    let tickets = state
+        .lock()
+        .map_err(|_| "state lock is poisoned".to_owned())?
+        .begin_open(&[Side::Left, Side::Right]);
     let (left, right, diff) = open_compare_archives_from_paths(left_path, right_path).await?;
     let prepared = prepare_compare_archives(left, right)?;
-    let (left, right, displaced) = install_prepared_compare_archives(state.inner(), prepared)?;
+    let (left, right, displaced) =
+        install_prepared_compare_archives(state.inner(), prepared, tickets)?;
     drop(displaced);
     Ok(CompareSourcesResult { left, right, diff })
 }
@@ -88,6 +98,61 @@ pub(crate) async fn compute_nested_diff(
     tauri::async_runtime::spawn_blocking(move || compute_nested_diff_from_archives(left, right))
         .await
         .map_err(|error| error.to_string())?
+}
+
+/// Paths that differ in bytes but not in code. Slow on a big archive, so the
+/// tree appears first and asks for these afterwards; a new root request cancels
+/// the ones before it.
+#[tauri::command]
+pub(crate) async fn find_rebuilt_entries(
+    nested_path: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<Vec<String>, String> {
+    let (left, right, sidecar, generation, generation_id) = {
+        let state = state
+            .lock()
+            .map_err(|_| "state lock is poisoned".to_owned())?;
+        let generation = Arc::clone(&state.rebuild_generation);
+        if nested_path.is_none() {
+            generation.fetch_add(1, Ordering::SeqCst);
+        }
+        let generation_id = generation.load(Ordering::SeqCst);
+        (
+            side_snapshot(&state, Side::Left),
+            side_snapshot(&state, Side::Right),
+            Arc::clone(&state.prefetch_sidecar),
+            generation,
+            generation_id,
+        )
+    };
+    let (left, right) = match nested_path {
+        Some(path) => (
+            resolve_optional_side_nested_archive(left, path.clone()).await?,
+            resolve_optional_side_nested_archive(right, path).await?,
+        ),
+        None => (
+            left.map(|source| source.archive),
+            right.map(|source| source.archive),
+        ),
+    };
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(Vec::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let cancelled = || generation.load(Ordering::SeqCst) != generation_id;
+        let rebuilt = compare(&left, &right)
+            .pairs
+            .into_iter()
+            .filter(|pair| is_rebuilt(&left, &right, pair, &sidecar, &cancelled))
+            .map(|pair| pair.path)
+            .collect();
+        if cancelled() {
+            return Err("comparison was replaced".to_owned());
+        }
+        Ok(rebuilt)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub(crate) fn compute_nested_diff_from_archives(

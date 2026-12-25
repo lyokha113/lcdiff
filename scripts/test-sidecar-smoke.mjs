@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -11,7 +11,7 @@ const tmp = mkdtempSync(join(tmpdir(), "lcdiff-sidecar-smoke-"));
 
 try {
   mkdirSync(join(tmp, "demo"));
-  mkdirSync(join(tmp, "classes"));
+  mkdirSync(join(tmp, "classes", "demo"), { recursive: true });
   writeFileSync(
     join(tmp, "demo", "Hello.java"),
     [
@@ -24,8 +24,18 @@ try {
       "",
     ].join("\n"),
   );
+  // A top-level class whose name merely contains `$`: it must not replace Hello's source.
+  writeFileSync(
+    join(tmp, "demo", "Hello$Aside.java"),
+    'package demo; class Hello$Aside { String value() { return "not-nested"; } }\n',
+  );
+  writeFileSync(
+    join(tmp, "demo", "Lonely.java"),
+    'package demo; class Lonely { String value() { return "still-readable"; } }\n',
+  );
   writeFileSync(join(tmp, "classes", "Malformed.class"), "not-bytecode");
-  run("javac", ["--release", "8", "-d", join(tmp, "classes"), join(tmp, "demo", "Hello.java")]);
+  writeFileSync(join(tmp, "classes", "demo", "Lonely$Bad.class"), "not-bytecode");
+  run("javac", ["--release", "8", "-d", join(tmp, "classes"), join(tmp, "demo", "Hello.java"), join(tmp, "demo", "Hello$Aside.java"), join(tmp, "demo", "Lonely.java")]);
   run("jar", ["cf", join(tmp, "hello.jar"), "-C", join(tmp, "classes"), "."]);
 
   const child = spawn(java, ["-jar", jar], { stdio: ["pipe", "pipe", "inherit"] });
@@ -103,6 +113,29 @@ try {
   });
   assertIncludes(vineflowerDecompiler, "hello-lcdiff");
   assertSameSource(defaultDecompiler, vineflowerDecompiler);
+  assertIncludes(vineflowerDecompiler, 'println("anon")');
+  assertIncludes(vineflowerDecompiler, 'return "inner"');
+  assertNotIncludes(vineflowerDecompiler, "not-nested");
+  assertIncludes(
+    await request(child, pending, {
+      id: "vineflower-inner",
+      action: "decompile",
+      engine: "vineflower",
+      classpath: [archive],
+      entry: "demo/Hello$Inner.class",
+    }),
+    'return "inner"',
+  );
+  assertIncludes(
+    await request(child, pending, {
+      id: "vineflower-corrupt-inner",
+      action: "decompile",
+      engine: "vineflower",
+      classpath: [archive],
+      entry: "demo/Lonely.class",
+    }),
+    "still-readable",
+  );
   assertIncludes(
     await request(child, pending, {
       id: "jd-core",
@@ -123,6 +156,43 @@ try {
     }),
     "hello-lcdiff",
   );
+  // Classes also come from a folder or a class file that was opened on its own.
+  const classFolder = join(tmp, "classes");
+  const inFolder = { action: "decompile", engine: "vineflower", entry: "demo/Hello.class", classpath: [classFolder] };
+  const folderSource = await request(child, pending, { ...inFolder, id: "folder" });
+  assertIncludes(folderSource, 'println("anon")');
+  assertSameSource(folderSource, vineflowerDecompiler);
+  const lonelyFile = join(classFolder, "demo", "Lonely.class");
+  assertIncludes(
+    await request(child, pending, { ...inFolder, id: "file", entry: "Lonely.class", classpath: [lonelyFile] }),
+    "still-readable",
+  );
+  const outside = await request(child, pending, { id: "outside", action: "codeHash", entry: "../classes/demo/Hello.class", classpath: [join(tmp, "demo")] });
+  if (outside.ok) throw new Error("a folder request read a file outside the folder");
+  // Names from `-parameters` and unknown attributes are part of the code hash.
+  const variants = join(tmp, "variants");
+  const hashOf = async (name, source, ...options) => {
+    mkdirSync(join(variants, name), { recursive: true });
+    writeFileSync(join(variants, "P.java"), source);
+    run("javac", ["--release", "8", ...options, "-d", join(variants, name), join(variants, "P.java")]);
+    const response = await request(child, pending, { id: name, action: "codeHash", entry: "P.class", classpath: [join(variants, name)] });
+    assertOk(response);
+    return response.source;
+  };
+  const gross = await hashOf("gross", "class P { void pay(int gross) {} }", "-parameters");
+  const net = await hashOf("net", "class P { void pay(int net) {} }", "-parameters");
+  const moved = await hashOf("moved", "\n\nclass P { void pay(int gross) {} }", "-parameters");
+  if (gross === net) throw new Error("a renamed runtime parameter was not seen");
+  if (gross !== moved) throw new Error("line numbers changed the code hash");
+  // A class name that leads out of the output folder must not write there.
+  const plain = readFileSync(join(variants, "gross", "P.class"));
+  const evilName = "../../evil";
+  const at = plain.indexOf(Buffer.from([1, 0, 1, 0x50]));
+  const evil = Buffer.concat([plain.subarray(0, at), Buffer.from([1, 0, evilName.length]), Buffer.from(evilName), plain.subarray(at + 4)]);
+  writeFileSync(join(variants, "Evil.class"), evil);
+  const refused = await request(child, pending, { id: "evil", action: "decompile", engine: "vineflower", entry: "Evil.class", classpath: [variants] });
+  if (refused.ok || !refused.message.includes("unsafe class name")) throw new Error(JSON.stringify(refused));
+
   const malformed = await request(child, pending, {
     id: "malformed",
     action: "disassemble",
@@ -132,7 +202,7 @@ try {
   if (malformed.ok || malformed.fallback !== "bytecode") throw new Error(JSON.stringify(malformed));
   child.kill();
   console.log(
-    "sidecar smoke passed: ping, CFR, inner/anonymous classes, ASM, Vineflower, JD-Core, JD-Core v0, malformed fallback",
+    "sidecar smoke passed: ping, CFR, inner/anonymous classes, ASM, Vineflower, JD-Core, JD-Core v0, class folders and files, code hash, unsafe names, malformed fallback",
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

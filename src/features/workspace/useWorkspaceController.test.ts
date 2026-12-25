@@ -19,12 +19,12 @@ function renderController(mode: "compare" | "single") {
   return renderHook(() =>
     useWorkspaceController({
       mode,
-      setPairs: vi.fn(),
       viewWorkspace,
       setViewWorkspace: vi.fn(),
       selectedSearchResult: undefined,
       isCurrentViewRequest: () => true,
       currentViewRequestGeneration: () => 0,
+      getViewDraft: () => undefined,
       onMessage: vi.fn(),
       fontRemeasureKey: "initial",
     }),

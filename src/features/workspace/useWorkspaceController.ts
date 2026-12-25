@@ -74,12 +74,13 @@ export interface WorkspaceMergeEditorPort {
 
 export interface WorkspaceControllerOptions {
   mode: Mode;
-  setPairs: Dispatch<SetStateAction<ComparePair[]>>;
   viewWorkspace: ViewWorkspaceState;
   setViewWorkspace: Dispatch<SetStateAction<ViewWorkspaceState>>;
   selectedSearchResult: SearchResult | undefined;
   isCurrentViewRequest(generation: number, sourceId?: string): boolean;
   currentViewRequestGeneration(): number;
+  /** Staged text of a View entry, shown instead of the bytes on disk. */
+  getViewDraft(entryPath: string): string | undefined;
   onMessage(message: string): void;
   fontRemeasureKey: string;
 }
@@ -204,12 +205,12 @@ function currentDiffBlockIndex(
 
 export function useWorkspaceController({
   mode,
-  setPairs,
   viewWorkspace,
   setViewWorkspace,
   selectedSearchResult,
   isCurrentViewRequest,
   currentViewRequestGeneration,
+  getViewDraft,
   onMessage,
   fontRemeasureKey,
 }: WorkspaceControllerOptions) {
@@ -456,19 +457,23 @@ export function useWorkspaceController({
     );
   }, [activeTab, mode, preview, selected, setOpenTabs, viewMode]);
 
+  const showViewTab = useCallback((tab: ViewEntryTab | undefined) => {
+    setActiveTab(tab?.entryPath ?? "files");
+    setSelected(tab && viewPairFromPreview(tab));
+    setPreview(tab ? { left: tab.preview } : {});
+    setEditBuffer(tab ? getViewDraft(tab.entryPath) ?? tab.preview.content : "");
+    setViewMode(tab?.viewMode ?? "source");
+  }, [getViewDraft, setActiveTab, setEditBuffer, setPreview, setSelected, setViewMode]);
+
   const focusViewTab = useCallback((path: string) => {
     if (!activeViewSource) return;
     const tab = activeViewSource.entryTabs.find((candidate) => candidate.entryPath === path);
     if (!tab) return;
     focusCounter.current += 1;
     const stamp = focusCounter.current;
-    setSelected(viewPairFromPreview(tab));
-    setPreview({ left: tab.preview });
-    setEditBuffer(tab.preview.content);
-    setViewMode(tab.viewMode);
-    setActiveTab(path);
+    showViewTab(tab);
     setViewWorkspace((current) => focusViewEntryTab(current, activeViewSource.id, path, stamp));
-  }, [activeViewSource, setViewWorkspace]);
+  }, [activeViewSource, setViewWorkspace, showViewTab]);
 
   const focusTab = useCallback((path: string) => {
     if (mode === "single") {
@@ -488,19 +493,8 @@ export function useWorkspaceController({
       activeSourceId: sourceId,
       activeEntryPath: tab?.entryPath,
     }));
-    setActiveTab(tab?.entryPath ?? "files");
-    if (tab) {
-      setSelected(viewPairFromPreview(tab));
-      setPreview({ left: tab.preview });
-      setEditBuffer(tab.preview.content);
-      setViewMode(tab.viewMode);
-    } else {
-      setSelected(undefined);
-      setPreview({});
-      setEditBuffer("");
-      setViewMode("source");
-    }
-  }, [setViewWorkspace, viewWorkspace.sources]);
+    showViewTab(tab);
+  }, [setViewWorkspace, showViewTab, viewWorkspace.sources]);
 
   const closeViewEntryTab = useCallback((path: string) => {
     if (!activeViewSource) return;
@@ -520,19 +514,8 @@ export function useWorkspaceController({
       ),
     }));
     if (activeTab !== path) return;
-    setActiveTab(nextTab?.entryPath ?? "files");
-    if (nextTab) {
-      setSelected(viewPairFromPreview(nextTab));
-      setPreview({ left: nextTab.preview });
-      setEditBuffer(nextTab.preview.content);
-      setViewMode(nextTab.viewMode);
-    } else {
-      setSelected(undefined);
-      setPreview({});
-      setEditBuffer("");
-      setViewMode("source");
-    }
-  }, [activeTab, activeViewEntryTab, activeViewSource, setViewWorkspace]);
+    showViewTab(nextTab);
+  }, [activeTab, activeViewEntryTab, activeViewSource, setViewWorkspace, showViewTab]);
 
   const closeViewSourceTab = useCallback((sourceId: string) => {
     const remainingSources = viewWorkspace.sources.filter((source) => source.id !== sourceId);
@@ -546,22 +529,9 @@ export function useWorkspaceController({
       ...closeViewSource(current, sourceId),
       activeEntryPath: nextTab?.entryPath,
     }));
-    if (closedActive) {
-      setActiveTab(nextTab?.entryPath ?? "files");
-      if (nextTab) {
-        setSelected(viewPairFromPreview(nextTab));
-        setPreview({ left: nextTab.preview });
-        setEditBuffer(nextTab.preview.content);
-        setViewMode(nextTab.viewMode);
-      } else {
-        setSelected(undefined);
-        setPreview({});
-        setEditBuffer("");
-        setViewMode("source");
-      }
-    }
+    if (closedActive) showViewTab(nextTab);
     return { closedActive, nextSourceId: nextSource?.id };
-  }, [activeViewEntryTab, activeViewSource, setViewWorkspace, viewWorkspace]);
+  }, [activeViewEntryTab, activeViewSource, setViewWorkspace, showViewTab, viewWorkspace]);
 
   const inspectViewEntry = useCallback(async (pair: ComparePair, force = false) => {
     const source = activeViewSource;
@@ -574,6 +544,8 @@ export function useWorkspaceController({
     const sourceId = source.id;
     const requestId = previewRequestId.current + 1;
     const generation = currentViewRequestGeneration();
+    // A finishing save can still hold the source the user has since left.
+    if (!isCurrentViewRequest(generation, sourceId)) return;
     previewRequestId.current = requestId;
     setSelected(pair);
     setActiveTab(pair.path);
@@ -581,7 +553,7 @@ export function useWorkspaceController({
     const nextPreview = await readViewEntry(source.id, pair.path);
     if (previewRequestId.current !== requestId || !isCurrentViewRequest(generation, sourceId)) return;
     setPreview({ left: nextPreview });
-    setEditBuffer(nextPreview.content);
+    setEditBuffer(getViewDraft(pair.path) ?? nextPreview.content);
     focusCounter.current += 1;
     const stamp = focusCounter.current;
     setViewWorkspace((current) => {
@@ -598,6 +570,7 @@ export function useWorkspaceController({
     activeViewSource,
     currentViewRequestGeneration,
     focusViewTab,
+    getViewDraft,
     isCurrentViewRequest,
     setViewWorkspace,
   ]);
@@ -625,7 +598,7 @@ export function useWorkspaceController({
     // have, so the diff and its merge controls vanished after a round trip.
     focusCounter.current += 1;
     setPreview({ left: next });
-    setEditBuffer(next.content);
+    setEditBuffer(getViewDraft(tab.entryPath) ?? next.content);
     setViewMode(tab.viewMode);
     setViewWorkspace((current) =>
       current.activeSourceId === sourceId
@@ -642,12 +615,27 @@ export function useWorkspaceController({
     activeViewEntryTab,
     activeViewSource,
     currentViewRequestGeneration,
+    getViewDraft,
     isCurrentViewRequest,
     setEditBuffer,
     setPreview,
     setViewMode,
     setViewWorkspace,
   ]);
+
+  // A save writes every staged entry but reloads only the one on screen; the other
+  // cached tabs must not keep, and later stage, the text from before the save.
+  const applySavedViewEdits = useCallback((sourceId: string, saved: Record<string, string>) => {
+    setViewWorkspace((current) => ({
+      ...current,
+      sources: current.sources.map((source) => source.id !== sourceId ? source : {
+        ...source,
+        entryTabs: source.entryTabs.map((tab) => saved[tab.entryPath] === undefined
+          ? tab
+          : { ...tab, preview: { ...tab.preview, content: saved[tab.entryPath] } }),
+      }),
+    }));
+  }, [setViewWorkspace]);
 
   const inspect = useCallback(async (pair: ComparePair, force = false) => {
     if (mode === "single") {
@@ -692,20 +680,7 @@ export function useWorkspaceController({
         void prefetchSiblings(side, pair.path);
       }
     }
-    if (
-      pair.status === "different" &&
-      pair.left?.kind === "class" &&
-      pair.right?.kind === "class" &&
-      !next.left?.content.startsWith("Decompiler unavailable:") &&
-      next.left?.content === next.right?.content
-    ) {
-      const metadataOnly = { ...pair, status: "differentMetadataOnly" as const };
-      setSelected(metadataOnly);
-      setPairs((current) =>
-        current.map((candidate) => (candidate.path === pair.path ? metadataOnly : candidate)),
-      );
-    }
-  }, [focusTab, inspectViewEntry, mode, openTabs, setPairs]);
+  }, [focusTab, inspectViewEntry, mode, openTabs]);
 
   const closeTab = useCallback((path: string) => {
     if (mode === "single") {
@@ -899,28 +874,24 @@ export function useWorkspaceController({
       const editor = diffEditorRef.current;
       if (!editor) return undefined;
       const changes = editor.getLineChanges() ?? [];
-      const line = editor.getModifiedEditor().getPosition()?.lineNumber ?? 1;
-      const change =
-        changes.find(
-          (candidate) =>
-            line >= candidate.modifiedStartLineNumber &&
-            line <= Math.max(
-              candidate.modifiedEndLineNumber,
-              candidate.modifiedStartLineNumber,
-            ),
-        ) ?? changes[0];
+      const side = diffNavigatorFocusSideRef.current;
+      const focusedEditor = side === "left" ? editor.getOriginalEditor() : editor.getModifiedEditor();
+      const change = changes[
+        currentDiffBlockIndex(changes, side, focusedEditor.getPosition()?.lineNumber)
+      ];
       if (!change) return undefined;
+      // For a side without lines Monaco gives the line before the gap and end 0.
+      const rangeOf = (rangeSide: Side) => {
+        const { start, end } = lineChangeRangeForSide(change, rangeSide);
+        return end === 0 ? { start: start + 1, end: start } : { start, end };
+      };
+      const source = rangeOf("left");
+      const target = rangeOf("right");
       return {
-        targetStart: change.modifiedStartLineNumber,
-        targetEnd:
-          change.modifiedEndLineNumber === 0
-            ? change.modifiedStartLineNumber - 1
-            : change.modifiedEndLineNumber,
-        sourceStart: change.originalStartLineNumber,
-        sourceEnd:
-          change.originalEndLineNumber === 0
-            ? change.originalStartLineNumber - 1
-            : change.originalEndLineNumber,
+        targetStart: target.start,
+        targetEnd: target.end,
+        sourceStart: source.start,
+        sourceEnd: source.end,
       };
     },
   }), [preview.left?.content, preview.right?.content, setEditBuffer]);
@@ -974,6 +945,7 @@ export function useWorkspaceController({
       inspect,
       inspectViewEntry,
       refreshActiveViewEntry,
+      applySavedViewEdits,
       closeTab,
       focusRelativeTab,
       closeActiveTab,

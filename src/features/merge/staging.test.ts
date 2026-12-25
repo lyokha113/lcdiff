@@ -4,6 +4,7 @@ import {
   fileStagingKey,
   invalidateStagingOperations,
   isCurrentStagingOperation,
+  sameText,
   stagingEntryPath,
   viewStagingKey,
 } from "./staging";
@@ -27,5 +28,10 @@ describe("staging ownership", () => {
 
     invalidateStagingOperations(owner);
     expect(isCurrentStagingOperation(owner, second)).toBe(false);
+  });
+
+  it("does not count a BOM or line endings the editor normalised as an edit", () => {
+    expect(sameText("\uFEFFa\r\nb\n", "a\r\nb\r\n")).toBe(true);
+    expect(sameText("a\n", "a")).toBe(false);
   });
 });
