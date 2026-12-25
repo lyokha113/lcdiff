@@ -28,17 +28,18 @@
 ### Compare archives and folders
 
 Load both sides, filter the tree by name or status, and open any matching entry
-beside the tree as a source, bytecode, text, metadata, or hex diff. In a Compare tab, switch line
-display between all content and differences to collapse long unchanged regions.
+beside the tree as a source, bytecode, text, metadata, or hex diff. In a Compare
+tab, switch line display between all content and differences to collapse long
+unchanged regions.
 
-![LCDiff Compare workspace with two Java archives](docs/images/lcdiff-compare.png)
+![LCDiff Compare workspace: file tree with status filters beside a decompiled Java diff](docs/images/lcdiff-compare.png)
 
 ### Inspect one or many sources
 
 View mode keeps multiple archives or folders open as source tabs and gives each
 source its own entry workspace.
 
-![LCDiff View workspace inspecting a Java archive](docs/images/lcdiff-view.png)
+![LCDiff View workspace: two archives open as source tabs with a decompiled class](docs/images/lcdiff-view.png)
 
 > Screenshots were captured directly from the LCDiff macOS desktop build using
 > small local demo JARs.
@@ -55,6 +56,7 @@ source its own entry workspace.
 | Free-text inputs | Paste or type drafts, drop one or two UTF-8 text files into the left/right drafts, and use **Clear drafts** to start over without clearing temporary result history. |
 | Java decompilation | Read-only Java through Vineflower, CFR, JD-Core, or JD-Core v0, with ASM Textifier bytecode as a separate view. |
 | Monaco diff workspace | Source, bytecode, and text diffs with tabs, line navigation, **All / Differences** line display, whitespace controls, font settings, and compact layouts. Differences keeps local context and lets Monaco reveal collapsed unchanged regions on demand. |
+| Fast navigation | Command palette for files and commands (`Cmd/Ctrl+K`), previous/next file stepping, arrow-key movement in the tree, and a resizable divider between tree and diff. |
 | Binary inspection | Size, CRC, SHA-256, metadata, and hex previews when an entry is not safely renderable as text. |
 | Deep search | Path, text, constant-pool, and optional decompiled-source search with cancellable background work and clickable results. |
 | Safe staged merge | Copy selected entries or hunks between sides, review pending changes, then save atomically with optional backups. For cumulative work, create a session-only temporary target from an empty archive or a copy of one source, merge replacement sources into it, then explicitly save or discard it. |
