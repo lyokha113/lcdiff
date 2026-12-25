@@ -92,33 +92,16 @@ an entry, and a third source overwrites one conflict while skipping another.
 It reopens the exported archive and checks the original bytes, so `Skip` is
 proven to preserve the seeded target bytes rather than remove the entry.
 
-`src-tauri/tauri.conf.json` intentionally keeps
-`bundle.createUpdaterArtifacts` enabled. The default command shown in the proof
-ladder,
+Local bundle builds need no updater key:
 
 ```bash
 npm run tauri -- build --debug --bundles app
 ```
 
-is therefore the real updater-signing gate. It requires
-`TAURI_SIGNING_PRIVATE_KEY` and, for an encrypted key,
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Without the private key, Tauri may finish
-compiling and create `LCDiff.app`, then exit non-zero when it attempts to sign
-the updater artifact. Record that command as failed rather than treating the
-created app alone as a green signing gate.
-
-For unsigned local app-bundle validation when the updater signing key is not
-available, override only the local invocation:
-
-```bash
-npm run tauri -- build --debug --bundles app \
-  --config '{"bundle":{"createUpdaterArtifacts":false}}'
-```
-
-This override validates the local `.app` bundle and packaged resources only. It
-does not validate updater artifact generation/signing, release signing,
-Developer ID signing, or notarization, and it does not change the checked-in
-release configuration.
+This validates the local `.app` bundle and packaged resources only. Updater
+artifacts are signed after the build, by the `sign` job of the `Release`
+workflow, so a local build proves neither updater signing, release signing,
+Developer ID signing, nor notarization.
 
 The debug bundle gate is artifact-backed only after inspecting
 `target/debug/bundle/macos/LCDiff.app` and its bundled
@@ -132,10 +115,9 @@ public release publication as separate external gates in
 
 ## Build Linux
 
-For release artifacts, prefer Docker from any host. Future `v*` tags run the
-`Linux Release` workflow, which calls the same matrix script on
-`ubuntu-latest` for Ubuntu 22.04 and Ubuntu 24.04, then uploads the staged
-release assets.
+For release artifacts, prefer Docker from any host. For a `v*` tag, the
+`Release` workflow calls the same matrix script on `ubuntu-latest` for Ubuntu
+22.04 and Ubuntu 24.04.
 
 ```bash
 docker/build-linux-matrix.sh --arch amd64 --bundles appimage,deb
@@ -178,9 +160,8 @@ Debug app bundle:
 npm run tauri -- build --debug --bundles app
 ```
 
-Future `v*` tags run the `macOS Release` workflow on `macos-15`, which calls
-the macOS distribution verifier for Apple Silicon and uploads the DMG plus
-`install-macos.sh`.
+For a `v*` tag, the `Release` workflow calls the macOS distribution verifier for
+Apple Silicon on `macos-15`.
 
 Release distribution order is always sign, notarize, package DMG, then verify:
 
@@ -236,11 +217,14 @@ present, `scripts\build-windows.ps1 -SignIfSecretsPresent` signs `.exe` and
 
 Use [RELEASING.md](RELEASING.md) for the full tagged release process.
 
-Future release tags build and upload platform assets through:
+Release tags run `Release` (`.github/workflows/release.yml`), which publishes
+after all of these succeed:
 
 - `macOS Release` (`.github/workflows/macos-release.yml`).
 - `Linux Release` (`.github/workflows/linux-release.yml`).
 - `Windows Release` (`.github/workflows/windows-release.yml`).
+
+It then calls `AUR Release` (`.github/workflows/aur-release.yml`).
 
 Current release focus:
 

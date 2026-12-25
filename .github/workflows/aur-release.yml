@@ -1,0 +1,106 @@
+name: AUR Release
+
+on:
+  # Called by release.yml after the GitHub Release is public. A manual run
+  # publishes the metadata of the selected ref, for an AUR-only correction.
+  workflow_call:
+    secrets:
+      AUR_SSH_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-aur:
+    name: Publish AUR metadata
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify AUR metadata matches a published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pkgver="$(sed -n 's/^pkgver=//p' aur/lcdiff/PKGBUILD)"
+          srcinfo_pkgver="$(sed -n 's/^\t*pkgver = //p' aur/lcdiff/.SRCINFO)"
+
+          test -n "$pkgver"
+          test "$srcinfo_pkgver" = "$pkgver"
+          test -f aur/lcdiff/LICENSE
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "v$pkgver"
+          fi
+          # Drafts are not found by tag, so this fails until the release is public.
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$pkgver" --jq .html_url
+          printf 'PKGVER=%s\n' "$pkgver" >> "$GITHUB_ENV"
+
+      - name: Validate AUR package on Arch Linux
+        shell: bash
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/aur/lcdiff:/pkg:ro" \
+            archlinux:base-devel \
+            bash -lc '
+              pacman -Syu --needed --noconfirm \
+                cairo gdk-pixbuf2 glib2 gtk3 \
+                hicolor-icon-theme libappindicator-gtk3 librsvg libsoup3 \
+                openssl pango webkit2gtk-4.1 xdotool git jdk17-openjdk \
+                maven nodejs npm rust namcap &&
+              useradd -m builder &&
+              cp -a /pkg /home/builder/lcdiff &&
+              chown -R builder:builder /home/builder/lcdiff &&
+              su - builder -c "
+                cd /home/builder/lcdiff &&
+                makepkg --verifysource &&
+                makepkg --cleanbuild --noconfirm &&
+                namcap PKGBUILD &&
+                namcap lcdiff-*.pkg.tar.zst
+              "
+            '
+
+      - name: Configure AUR SSH key
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          test -n "$AUR_SSH_PRIVATE_KEY"
+          install -m 0700 -d "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          chmod 0600 "$HOME/.ssh/aur"
+          ssh-keyscan -t ed25519 aur.archlinux.org > "$HOME/.ssh/known_hosts"
+          cat >> "$HOME/.ssh/config" <<'EOF'
+          Host aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/aur
+            IdentitiesOnly yes
+          EOF
+          chmod 0600 "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
+
+      - name: Publish package source to AUR
+        shell: bash
+        run: |
+          aur_checkout="$RUNNER_TEMP/lcdiff-aur"
+          git clone ssh://aur@aur.archlinux.org/lcdiff.git "$aur_checkout"
+          cp aur/lcdiff/PKGBUILD "$aur_checkout/PKGBUILD"
+          cp aur/lcdiff/.SRCINFO "$aur_checkout/.SRCINFO"
+          cp aur/lcdiff/LICENSE "$aur_checkout/LICENSE"
+
+          cd "$aur_checkout"
+          git config user.name "lyokha113"
+          git config user.email "lyokha113@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO LICENSE
+
+          if git diff --cached --quiet; then
+            echo "AUR metadata is already current."
+            exit 0
+          fi
+
+          git commit -m "Update lcdiff to v$PKGVER"
+          git push origin HEAD:master

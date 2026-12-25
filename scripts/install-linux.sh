@@ -21,32 +21,47 @@ fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-quit_running_lcdiff() {
-  printf '==> Stopping any running LCDiff app\n'
-  pkill -f "LCDiff.AppImage" >/dev/null 2>&1 || true
-  pkill -f "lcdiff-desktop" >/dev/null 2>&1 || true
+# Never kill it: LCDiff may hold unsaved changes. Compare the executable, because
+# an AppImage process does not carry the app's name.
+require_closed_lcdiff() {
+  local exe
+  for exe in /proc/[0-9]*/exe; do
+    case "$(readlink "$exe" 2>/dev/null || true)" in
+      */lcdiff-desktop | */lcdiff-desktop\ \(deleted\))
+        printf 'LCDiff is running. Save your work, quit LCDiff, then run this installer again.\n' >&2
+        exit 1
+        ;;
+    esac
+  done
 }
 
 # --- locate the artifact -----------------------------------------------------
 ART="${1:-}"
 if [[ -z "$ART" ]]; then
-  ART="$(ls -1 "$HERE"/*.AppImage "$PWD"/*.AppImage "$HERE"/*.deb "$PWD"/*.deb 2>/dev/null | head -1 || true)"
+  FOUND="$(ls -1 "$HERE"/LCDiff_*.AppImage "$PWD"/LCDiff_*.AppImage \
+    "$HERE"/LCDiff_*.deb "$PWD"/LCDiff_*.deb 2>/dev/null | sort -u || true)"
+  if [[ "$FOUND" == *$'\n'* ]]; then
+    printf 'Several LCDiff packages found. Pass the one to install:\n%s\n' "$FOUND" >&2
+    exit 1
+  fi
+  ART="$FOUND"
 fi
 if [[ -z "$ART" || ! -f "$ART" ]]; then
-  printf 'No .AppImage or .deb found. Pass the path: scripts/install-linux.sh path/to/LCDiff*.AppImage\n' >&2
+  printf 'No LCDiff .AppImage or .deb found. Pass the path: scripts/install-linux.sh path/to/LCDiff*.AppImage\n' >&2
   exit 1
 fi
+# apt takes a bare file name for a package name.
+ART="$(realpath "$ART")"
+require_closed_lcdiff
 
 case "$ART" in
   *.deb)
-    quit_running_lcdiff
     printf '==> Installing %s via apt (needs sudo)\n' "$ART"
     sudo apt-get update
     sudo apt-get install -y "$ART"
     printf '\nDone. Launch from the app menu or run: lcdiff\n'
     ;;
   *.AppImage)
-    quit_running_lcdiff
     PREFIX="${LCDIFF_PREFIX:-$HOME/.local}"
     BIN="$PREFIX/bin"
     APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -57,9 +72,29 @@ case "$ART" in
 
     printf '==> Installing AppImage to %s/LCDiff.AppImage\n' "$OPT"
     $SUDO mkdir -p "$OPT" "$BIN" "$APPS_DIR"
-    $SUDO cp "$ART" "$OPT/LCDiff.AppImage"
-    $SUDO chmod +x "$OPT/LCDiff.AppImage"
-    $SUDO ln -sf "$OPT/LCDiff.AppImage" "$BIN/lcdiff"
+    # Rename into place: an interrupted copy must not replace a working app.
+    $SUDO cp "$ART" "$OPT/LCDiff.AppImage.new"
+    $SUDO chmod +x "$OPT/LCDiff.AppImage.new"
+    $SUDO mv -f "$OPT/LCDiff.AppImage.new" "$OPT/LCDiff.AppImage"
+
+    # An AppImage starts the app in another folder, so the launcher makes paths
+    # absolute first. Rename into place: writing would follow an older symlink.
+    $SUDO tee "$BIN/lcdiff.new" >/dev/null <<EOF
+#!/bin/sh
+previous=start
+for arg do
+  case "\$previous:\$arg" in
+    start:diff | --focus:* | *:-* | *:/*) ;;
+    *) [ ! -e "\$arg" ] || arg="\$PWD/\$arg" ;;
+  esac
+  previous="\$arg"
+  shift
+  set -- "\$@" "\$arg"
+done
+exec "$OPT/LCDiff.AppImage" "\$@"
+EOF
+    $SUDO chmod 755 "$BIN/lcdiff.new"
+    $SUDO mv -f "$BIN/lcdiff.new" "$BIN/lcdiff"
 
     printf '==> Writing desktop entry\n'
     DESKTOP="$APPS_DIR/lcdiff.desktop"

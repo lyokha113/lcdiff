@@ -1,0 +1,151 @@
+name: Release
+run-name: Release ${{ github.ref_name }}
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check tag and versions
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Match tag, project versions, and release notes
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            printf 'tag %s does not match project version %s\n' "$GITHUB_REF_NAME" "$version" >&2
+            exit 1
+          fi
+          node scripts/verify-docs.mjs
+
+      - name: Test release asset script
+        shell: bash
+        run: node --test scripts/release-assets.test.mjs
+
+  linux:
+    needs: check
+    uses: ./.github/workflows/linux-release.yml
+
+  macos:
+    needs: check
+    uses: ./.github/workflows/macos-release.yml
+
+  windows:
+    needs: check
+    uses: ./.github/workflows/windows-release.yml
+    secrets:
+      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+
+  # The updater key exists only in this job, which never runs build code or
+  # dependency install scripts.
+  sign:
+    name: Sign updater artifacts
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Install the Tauri CLI
+        shell: bash
+        run: npm ci --ignore-scripts
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: lcdiff-*
+          merge-multiple: true
+          path: artifacts/release
+
+      - name: Sign updater artifacts
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          for file in artifacts/release/*.app.tar.gz artifacts/release/*.AppImage artifacts/release/*-setup.exe; do
+            node_modules/.bin/tauri signer sign "$file" > /dev/null
+          done
+
+      - name: Write updater manifests and check the asset list
+        shell: bash
+        run: node scripts/release-assets.mjs artifacts/release
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: artifacts/release/*
+          if-no-files-found: error
+
+  # Everything goes to a draft first, so "Latest" never points at a release with
+  # platforms missing.
+  publish:
+    name: Publish GitHub Release
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: artifacts/release
+
+      - name: Upload to a draft, then publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          draft="$(gh release list --json tagName,isDraft \
+            --jq '.[] | select(.tagName == env.GITHUB_REF_NAME) | .isDraft')"
+          if [[ "$draft" == "false" ]]; then
+            printf 'release %s is already public; not replacing its assets\n' "$tag" >&2
+            exit 1
+          fi
+          if [[ -z "$draft" ]]; then
+            gh release create "$tag" --draft --verify-tag \
+              --title "$tag" --notes-file "docs/release-notes/$tag.md"
+          fi
+          gh release upload "$tag" artifacts/release/* --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name' | LC_ALL=C sort > uploaded.txt
+          find artifacts/release -type f -exec basename {} \; | LC_ALL=C sort > expected.txt
+          diff expected.txt uploaded.txt
+          gh release edit "$tag" --draft=false --latest
+
+  aur:
+    needs: publish
+    uses: ./.github/workflows/aur-release.yml
+    secrets:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

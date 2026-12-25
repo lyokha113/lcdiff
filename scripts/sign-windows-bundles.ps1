@@ -22,13 +22,14 @@ if (-not (Test-Path -LiteralPath $CertificatePath -PathType Leaf)) {
   throw "certificate file not found: $CertificatePath"
 }
 
-$signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+$signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue |
+  Select-Object -First 1 -ExpandProperty Source
 if ($null -eq $signtool) {
   $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
   if (Test-Path -LiteralPath $kitsRoot) {
     $signtool = Get-ChildItem -LiteralPath $kitsRoot -Filter signtool.exe -Recurse |
       Sort-Object FullName -Descending |
-      Select-Object -First 1
+      Select-Object -First 1 -ExpandProperty FullName
   }
 }
 
@@ -46,14 +47,16 @@ if ($artifacts.Count -eq 0) {
 }
 
 foreach ($artifact in $artifacts) {
-  & $signtool.FullName sign `
+  & $signtool sign `
     /fd SHA256 `
     /td SHA256 `
     /tr $TimestampUrl `
     /f $CertificatePath `
     /p $CertificatePassword `
     $artifact.FullName
-  & $signtool.FullName verify /pa /v $artifact.FullName
+  if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $($artifact.FullName)" }
+  & $signtool verify /pa /v $artifact.FullName
+  if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $($artifact.FullName)" }
 }
 
 Write-Host "signed $($artifacts.Count) Windows bundle artifact(s) under $BundleDir"

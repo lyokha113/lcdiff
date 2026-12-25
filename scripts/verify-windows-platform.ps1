@@ -23,7 +23,12 @@ function Invoke-Step {
   )
 
   Write-Host "==> $Name"
+  # A failing native command does not throw by itself.
+  $global:LASTEXITCODE = 0
   & $Script
+  if ($LASTEXITCODE -ne 0) {
+    throw "$Name failed with exit code $LASTEXITCODE"
+  }
 }
 
 function Require-Command {

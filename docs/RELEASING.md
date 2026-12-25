@@ -1,9 +1,27 @@
 # Releasing LCDiff
 
 End-to-end runbook for cutting a tagged GitHub release with macOS, Linux, and
-Windows artifacts. Future `v*` tags run GitHub Actions release workflows that
-build and upload platform assets automatically. The local commands below are
-the same build paths, kept for debugging and manual fallback releases.
+Windows artifacts. Pushing a `v*` tag runs the `Release` workflow
+(`.github/workflows/release.yml`), which:
+
+1. checks that the tag, the project versions, and the release notes match;
+2. builds macOS, Linux, and Windows without any secret or write access;
+3. signs the updater artifacts in a separate job that runs no build code;
+4. uploads the complete asset set to a draft release and publishes it once;
+5. publishes the AUR package.
+
+If a platform fails, nothing is published: fix the cause and use **Re-run failed
+jobs**. The local commands below are the same build paths, kept for debugging
+and manual fallback releases.
+
+To try the builds without a release, run a platform workflow by hand. It builds
+the selected ref and only stores a workflow artifact:
+
+```bash
+gh workflow run linux-release.yml --ref <branch>
+gh workflow run macos-release.yml --ref <branch>
+gh workflow run windows-release.yml --ref <branch>
+```
 
 Targets the current build focus: **macOS (Apple Silicon)**, **Linux (x86_64,
 Ubuntu 22.04 LTS and Ubuntu 24.04 LTS)**, and **Windows 10/11 x64**.
@@ -37,18 +55,19 @@ latest-windows-x86_64.json
 ```
 
 The app endpoint in `src-tauri/tauri.conf.json` uses
-`latest-{{target}}-{{arch}}.json` so the independent platform workflows do not
-overwrite one shared manifest. Native update uses signed updater artifacts where
-Tauri supports the current package; unsupported packages and failed updater
-checks fall back to GitHub Releases.
+`latest-{{target}}-{{arch}}.json`, one manifest per platform. Native update uses
+signed updater artifacts where Tauri supports the current package; unsupported
+packages and failed updater checks fall back to GitHub Releases.
 
 Required GitHub secrets:
 
 - `TAURI_SIGNING_PRIVATE_KEY`
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
 
-`src-tauri/tauri.conf.json` keeps `bundle.createUpdaterArtifacts` enabled and
-stores the public updater key. The private key must never be committed.
+`src-tauri/tauri.conf.json` stores the public updater key. The private key must
+never be committed, and no build step receives it: the `sign` job signs the
+finished files, then `scripts/release-assets.mjs` checks each signature against
+the public key, writes the manifests, and checks the asset list.
 
 ## 1. Pick the version
 
@@ -62,15 +81,15 @@ Bump all three for a new version, commit, then tag `v<version>`.
 
 ## 2. Build the macOS bundle
 
-Future tags run the `macOS Release` workflow from
-`.github/workflows/macos-release.yml`. It builds on `macos-15`, runs:
+The `Release` workflow calls `.github/workflows/macos-release.yml`. It builds on
+`macos-15` and runs:
 
 ```bash
 scripts/verify-macos-distribution.sh --target aarch64-apple-darwin
 ```
 
-Then it uploads `LCDiff-<version>-aarch64.dmg` and `install-macos.sh` to the
-matching GitHub Release.
+That script also makes the updater archive `LCDiff.app.tar.gz` from the final
+signed app, so an in-app update installs the same app as the DMG.
 
 For a local/manual macOS build:
 
@@ -101,16 +120,14 @@ see `docs/OPERATIONS_MACOS.md`.
 
 ## 3. Build the Linux bundles
 
-Future tags run the `Linux Release` workflow from
-`.github/workflows/linux-release.yml`. It builds the Docker matrix on
-`ubuntu-latest`, then stages unique GitHub release asset names:
+The `Release` workflow calls `.github/workflows/linux-release.yml`. It builds the
+Docker matrix on `ubuntu-latest`, then stages unique GitHub release asset names:
 
 ```text
 LCDiff_<version>_ubuntu22.04_amd64.AppImage
 LCDiff_<version>_ubuntu22.04_amd64.deb
 LCDiff_<version>_ubuntu24.04_amd64.AppImage
 LCDiff_<version>_ubuntu24.04_amd64.deb
-install-linux.sh
 ```
 
 For a local/manual Linux build:
@@ -145,10 +162,9 @@ docker/build-linux-docker.sh --arch amd64 --ubuntu 26.04 --bundles appimage,deb
 
 ## 3.5 Build the Windows installer (GitHub Actions)
 
-Windows is phase-1 CI-built. Push a `v<version>` tag and the
-`Windows Release` workflow builds an unsigned NSIS installer on
-`windows-latest`, uploads it as a workflow artifact, and attaches it to the
-matching GitHub Release:
+Windows is phase-1 CI-built. The `Release` workflow calls
+`.github/workflows/windows-release.yml`, which builds an unsigned NSIS installer
+on `windows-latest`:
 
 ```text
 LCDiff-<version>-windows-x64-setup.exe
@@ -162,7 +178,8 @@ scripts\build-windows.ps1
 
 Signing is optional. Configure `WINDOWS_CERTIFICATE_BASE64` and
 `WINDOWS_CERTIFICATE_PASSWORD` repository secrets to enable Authenticode
-signing in the workflow.
+signing in the workflow's separate `authenticode` job. The updater signature is
+made after it, because Authenticode changes the installer.
 
 ## 3.6 Publish the AUR package
 
@@ -179,11 +196,11 @@ namcap lcdiff-*.pkg.tar.zst
 makepkg --printsrcinfo > .SRCINFO
 ```
 
-The `Linux Release` workflow publishes AUR metadata after the Ubuntu release
-matrix succeeds. Its isolated `publish-aur` job checks that `PKGBUILD` and
-`.SRCINFO` match the release tag, builds and audits the package in a clean Arch
-Linux container, then pushes `PKGBUILD`, `.SRCINFO`, and `LICENSE` to the AUR
-`master` branch. Configure the repository secret
+The `AUR Release` workflow (`.github/workflows/aur-release.yml`) runs after the
+GitHub Release is public. It checks that `PKGBUILD` and `.SRCINFO` match a
+published release, builds and audits the package in a clean Arch Linux container,
+then pushes `PKGBUILD`, `.SRCINFO`, and `LICENSE` to the AUR `master` branch.
+Configure the repository secret
 `AUR_SSH_PRIVATE_KEY` with a dedicated private key whose public key is registered
 on the AUR account. A tag-triggered run publishes metadata from that tag; a
 manual dispatch publishes metadata from the selected workflow ref, allowing an
@@ -192,33 +209,23 @@ it with `yay -S lcdiff` or `paru -S lcdiff`.
 
 ## 4. Publish the release
 
-Normal path: push the committed `v<version>` tag. The `macOS Release`,
-`Linux Release`, and `Windows Release` workflows attach their assets to the
-matching GitHub Release using `docs/release-notes/v<version>.md`.
+Normal path: push the committed `v<version>` tag and wait for the `Release`
+workflow. The release stays a draft until every asset in the table above is
+uploaded; the notes come from `docs/release-notes/v<version>.md`.
 
-Manual fallback: stage every artifact under one folder with unique basenames,
-then create the tagged release:
+Manual fallback: put the macOS DMG and updater archive, the Linux AppImages and
+`.deb` files, and the Windows installer in `artifacts/release` under their
+release names. With the updater key in `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, sign them, complete the set, and publish:
 
 ```bash
-gh release create v<version> \
-  artifacts/macos/LCDiff-<version>-aarch64.dmg \
-  artifacts/macos/LCDiff-<version>-aarch64.app.tar.gz \
-  artifacts/macos/LCDiff-<version>-aarch64.app.tar.gz.sig \
-  artifacts/release-linux/LCDiff_<version>_ubuntu22.04_amd64.AppImage \
-  artifacts/release-linux/LCDiff_<version>_ubuntu22.04_amd64.AppImage.sig \
-  artifacts/release-linux/LCDiff_<version>_ubuntu22.04_amd64.deb \
-  artifacts/release-linux/LCDiff_<version>_ubuntu24.04_amd64.AppImage \
-  artifacts/release-linux/LCDiff_<version>_ubuntu24.04_amd64.AppImage.sig \
-  artifacts/release-linux/LCDiff_<version>_ubuntu24.04_amd64.deb \
-  artifacts/windows/LCDiff-<version>-windows-x64-setup.exe \
-  artifacts/windows/LCDiff-<version>-windows-x64-setup.exe.sig \
-  artifacts/macos/latest-darwin-aarch64.json \
-  artifacts/release-linux/latest-linux-x86_64.json \
-  artifacts/windows/latest-windows-x86_64.json \
-  scripts/install-macos.sh \
-  artifacts/release-linux/install-linux.sh \
-  --title "LCDiff v<version>" \
-  --notes-file docs/release-notes/v<version>.md
+for file in artifacts/release/*.app.tar.gz artifacts/release/*.AppImage artifacts/release/*-setup.exe; do
+  npx tauri signer sign "$file"
+done
+node scripts/release-assets.mjs artifacts/release
+gh release create v<version> artifacts/release/* --draft --verify-tag \
+  --title "v<version>" --notes-file docs/release-notes/v<version>.md
+gh release edit v<version> --draft=false --latest
 ```
 
 ## 5. Verify the published release

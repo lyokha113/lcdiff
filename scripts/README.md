@@ -20,10 +20,12 @@ Platform verifiers (run on the relevant host):
 
 - `assemble-sidecar-resources.sh` — stage JVM sidecar resources.
 - `build-jlink-runtime.sh` — build the bundled Java runtime via `jlink`.
+- `test-cli-smoke.mjs` — runs `lcdiff diff` from `target/debug` (or `LCDIFF_BIN`) on JARs it compiles.
 - `test-sidecar-smoke.sh` / `test-sidecar-smoke.mjs` — sidecar smoke test.
 
 ## Packaging & Signing
 
+- `release-assets.mjs` — writes updater manifests and checks signatures and the release asset list; tested by `release-assets.test.mjs` (`node --test`).
 - `package-macos-dmg.sh` — build the final-app DMG.
 - `sign-macos-bundle.sh` — sign the macOS `.app`.
 - `notarize-macos-app.sh` — notarize the macOS app.

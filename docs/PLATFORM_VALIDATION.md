@@ -51,9 +51,10 @@ evidence.
 ## Windows Release Builder
 
 Release installers are built by `.github/workflows/windows-release.yml` on
-GitHub-hosted `windows-latest` runners for future `v*` tags. The workflow calls
-`scripts\build-windows.ps1`, uploads `artifacts/windows/*` as a workflow
-artifact, and attaches the installer to the matching GitHub Release.
+GitHub-hosted `windows-latest` runners. The workflow calls
+`scripts\build-windows.ps1` and uploads `artifacts/windows/*` as a workflow
+artifact. For a `v*` tag, `.github/workflows/release.yml` calls all three platform
+workflows and publishes only when every asset exists.
 
 ### Windows GUI subsystem
 
@@ -77,24 +78,22 @@ Windows launch or PE result.
 ## Linux Release Builder
 
 Linux release assets are built by `.github/workflows/linux-release.yml` on
-GitHub-hosted `ubuntu-latest` runners for future `v*` tags. The workflow calls
-`docker/build-linux-matrix.sh` for Ubuntu 22.04 and Ubuntu 24.04, uploads those
-staged AppImage/deb assets as a workflow artifact, and attaches uniquely named
-assets to the matching GitHub Release. Ubuntu 26.04 remains available as a
-local Docker build target.
+GitHub-hosted `ubuntu-latest` runners. The workflow calls
+`docker/build-linux-matrix.sh` for Ubuntu 22.04 and Ubuntu 24.04 and uploads the
+uniquely named AppImage/deb assets as a workflow artifact. Ubuntu 26.04 remains
+available as a local Docker build target.
 
 ## macOS Release Builder
 
 Apple Silicon macOS release assets are built by
-`.github/workflows/macos-release.yml` on GitHub-hosted `macos-15` runners for
-future `v*` tags. The workflow calls
-`scripts/verify-macos-distribution.sh --target aarch64-apple-darwin`, uploads
-the staged DMG as a workflow artifact, and attaches the DMG plus
-`install-macos.sh` to the matching GitHub Release.
+`.github/workflows/macos-release.yml` on GitHub-hosted `macos-15` runners. The
+workflow calls
+`scripts/verify-macos-distribution.sh --target aarch64-apple-darwin` and uploads
+the staged DMG and updater archive as a workflow artifact.
 
 ## In-app updater validation
 
-Each release workflow signs updater artifacts and publishes static
+The `Release` workflow signs updater artifacts and publishes static
 `latest.json`-style metadata as `latest-<target>-<arch>.json`. The app uses
 native update where Tauri supports the current package and fallback opens GitHub
 Releases when the package, platform, manifest, or signature cannot complete a
@@ -204,7 +203,8 @@ LCDIFF_JLINK_X86_64_APPLE_DARWIN=/path/to/x64-jdk/bin/jlink \
 The runner signs inside-out, strips extended attributes before strict signature
 verification, notarizes when Developer ID and Apple notary credentials are
 present, promotes the final `LCDiff.app`, packages the DMG, verifies the
-post-DMG app, mounts the DMG, verifies the mounted `LCDiff.app`, and writes
+post-DMG app, mounts the DMG, verifies the mounted `LCDiff.app`, makes and
+verifies the updater archive `LCDiff.app.tar.gz`, and writes
 `platform-validation/macos-distribution-*.md`.
 
 Pass evidence:

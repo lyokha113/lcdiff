@@ -31,7 +31,6 @@
   },
   "bundle": {
     "active": true,
-    "createUpdaterArtifacts": true,
     "icon": ["icons/icon.png"],
     "fileAssociations": [
       {
@@ -61,7 +60,12 @@
         "role": "Viewer"
       }
     ],
-    "resources": ["resources"]
+    "resources": ["resources"],
+    "linux": {
+      "deb": {
+        "files": { "/usr/bin/lcdiff": "linux/lcdiff" }
+      }
+    }
   },
   "plugins": {
     "updater": {

@@ -185,6 +185,7 @@ BUILD_STATUS="$([[ "$SKIP_BUILD" == "0" ]] && printf executed || printf skipped)
 
 APP_PATH="target/$TARGET/release/bundle/macos/LCDiff.app"
 DMG_PATH="target/$TARGET/release/bundle/dmg/LCDiff-$TARGET.dmg"
+UPDATER_PATH="$APP_PATH.tar.gz"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 VALIDATION_DIR="${TMPDIR:-/tmp}/lcdiff-macos-validation-$TARGET-$timestamp"
 SIGNED_APP_PATH="$VALIDATION_DIR/LCDiff-signed.app"
@@ -261,6 +262,16 @@ clean_bundle_xattrs "$FINAL_APP_PATH"
 codesign --verify --deep --strict --verbose=2 "$FINAL_APP_PATH"
 codesign -d --entitlements - "$FINAL_APP_PATH"
 
+# In-app updates must install the same signed app as the DMG, so the archive is
+# made here and not by the Tauri bundler, which runs before signing.
+step "package macOS updater archive"
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$UPDATER_PATH" \
+  -C "$(dirname "$FINAL_APP_PATH")" LCDiff.app
+UNPACK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lcdiff-updater.XXXXXX")"
+tar -xzf "$UPDATER_PATH" -C "$UNPACK_DIR"
+codesign --verify --deep --strict --verbose=2 "$UNPACK_DIR/LCDiff.app"
+rm -rf "$UNPACK_DIR"
+
 cat > "$REPORT_PATH" <<REPORT
 # macOS Distribution Evidence
 
@@ -273,6 +284,7 @@ cat > "$REPORT_PATH" <<REPORT
 - App: \`$APP_PATH\`
 - Validation app: \`$FINAL_APP_PATH\`
 - DMG: \`$DMG_PATH\`
+- Updater archive: \`$UPDATER_PATH\`
 - Target-specific JLINK env: \`$TARGET_JLINK_ENV\`
 - JLINK: \`$LCDIFF_JLINK\`
 - Expected Mach-O arch: \`$EXPECTED_ARCH\`
@@ -299,6 +311,7 @@ cat > "$REPORT_PATH" <<REPORT
 - \`clean_bundle_xattrs "$FINAL_APP_PATH"\` after DMG packaging
 - post-DMG \`codesign --verify --deep --strict --verbose=2 "$FINAL_APP_PATH"\`
 - post-DMG \`codesign -d --entitlements - "$FINAL_APP_PATH"\`
+- unpacked updater archive \`codesign --verify --deep --strict --verbose=2 LCDiff.app\`
 - mounted DMG contains \`LCDiff.app\`
 - mounted DMG contains \`Applications\` symlink
 - mounted DMG \`codesign --verify --deep --strict --verbose=2 LCDiff.app\`
