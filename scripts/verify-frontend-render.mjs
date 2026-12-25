@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import http from "node:http";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 const port = Number(process.env.LCDIFF_FRONTEND_RENDER_PORT ?? 5174);
@@ -197,9 +198,17 @@ function waitForServer() {
   });
 }
 
+// Started without npm: Node refuses to spawn `npm.cmd`, and killing npm on
+// Windows would leave the server running.
 const server = spawn(
-  process.platform === "win32" ? "npm.cmd" : "npm",
-  ["run", "dev", "--", "--host", "127.0.0.1", "--port", String(port)],
+  process.execPath,
+  [
+    fileURLToPath(new URL("../node_modules/vite/bin/vite.js", import.meta.url)),
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(port),
+  ],
   { stdio: ["ignore", "pipe", "pipe"] },
 );
 
